@@ -330,8 +330,11 @@
     const editorSave = document.getElementById("editor-save");
 
     let currentPath = "";
-    let currentEntries = [];
+    let folderEntries = [];
+    let searchResults = [];
     let isSearchMode = false;
+    let searchDebounceTimer = null;
+    let activeSearchSeq = 0;
     let selectedDeviceId = (new URLSearchParams(location.search).get("device") || "").trim();
 
     function syncUrlDeviceParam(id) {
@@ -488,8 +491,14 @@
     }
 
     async function loadDir(path) {
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
+      activeSearchSeq++;
       statusMsg.textContent = "Loading...";
       isSearchMode = false;
+      searchResults = [];
       try {
         const res = await apiFetch(`/api/list?path=${encodeURIComponent(path)}`);
         const data = await res.json();
@@ -500,10 +509,15 @@
           return;
         }
         currentPath = data.path || "";
-        currentEntries = data.entries || [];
+        folderEntries = data.entries || [];
         renderBreadcrumbs();
         upBtn.disabled = !currentPath;
-        applyFilter();
+        if (searchInput.value.trim()) {
+          applyFilter();
+          runDeepSearch();
+        } else {
+          applyFilter();
+        }
       } catch (err) {
         const msg = `Request failed: ${err.message}`;
         statusMsg.textContent = msg;
@@ -514,49 +528,56 @@
     function applyFilter() {
       const q = searchInput.value.trim().toLowerCase();
       if (!q) {
-        renderEntries(currentEntries);
-        statusMsg.textContent = `${currentEntries.length} item(s)`;
+        isSearchMode = false;
+        searchResults = [];
+        renderEntries(folderEntries);
+        statusMsg.textContent = `${folderEntries.length} item(s)`;
         return;
       }
-      const filtered = currentEntries.filter((entry) =>
+      const source = isSearchMode ? searchResults : folderEntries;
+      const filtered = source.filter((entry) =>
         entry.name.toLowerCase().includes(q) || (entry.path || "").toLowerCase().includes(q)
       );
-      renderEntries(filtered, q);
+      renderEntries(filtered, searchInput.value.trim());
       statusMsg.textContent = isSearchMode
-        ? `${filtered.length} search match(es) for "${searchInput.value.trim()}"`
-        : `${filtered.length} of ${currentEntries.length} item(s) match "${searchInput.value.trim()}"`;
+        ? `${filtered.length} subfolder match(es) for "${searchInput.value.trim()}"`
+        : `${filtered.length} local match(es) (searching subfolders...)`;
     }
 
     async function runDeepSearch() {
       const rawQuery = searchInput.value.trim();
       if (!rawQuery) {
         isSearchMode = false;
+        searchResults = [];
         applyFilter();
         return;
       }
-      statusMsg.textContent = `Searching subfolders for "${rawQuery}"...`;
+      const seq = ++activeSearchSeq;
+      statusMsg.textContent = `Searching all subfolders for "${rawQuery}"...`;
       try {
         const res = await apiFetch(
           `/api/search?path=${encodeURIComponent(currentPath)}&q=${encodeURIComponent(rawQuery)}`
         );
+        if (seq !== activeSearchSeq) return;
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) {
           isSearchMode = false;
           applyFilter();
           if (res.status === 404 || /Unknown/i.test(data.error || "")) {
-            statusMsg.textContent = `${statusMsg.textContent} (Update phone app for subfolder search)`;
+            statusMsg.textContent = `${folderEntries.filter((e) => e.name.toLowerCase().includes(rawQuery.toLowerCase())).length} folder match(es) — install updated phone APK for subfolder search`;
           } else {
             statusMsg.textContent = data.error || `Search error ${res.status}`;
           }
           return;
         }
         isSearchMode = true;
-        currentEntries = data.entries || [];
+        searchResults = data.entries || [];
         applyFilter();
         if (data.truncated) {
-          statusMsg.textContent += " (first 120 shown)";
+          statusMsg.textContent += " (first 200 shown)";
         }
-      } catch (err) {
+      } catch (_err) {
+        if (seq !== activeSearchSeq) return;
         isSearchMode = false;
         applyFilter();
       }
@@ -606,6 +627,23 @@
         const tdActions = document.createElement("td");
         const group = document.createElement("div");
         group.className = "row-actions";
+
+        if (isSearchMode) {
+          const parts = (entry.path || "").split("/").filter(Boolean);
+          parts.pop();
+          const parentPath = parts.join("/");
+          if (parentPath !== currentPath) {
+            const openFolderBtn = document.createElement("button");
+            openFolderBtn.type = "button";
+            openFolderBtn.className = "secondary";
+            openFolderBtn.textContent = "Open Folder";
+            openFolderBtn.onclick = () => {
+              searchInput.value = "";
+              loadDir(parentPath);
+            };
+            group.appendChild(openFolderBtn);
+          }
+        }
 
         if (!entry.isDir) {
           if (isApk) {
@@ -760,24 +798,50 @@
       fullscreenBtn.textContent = document.fullscreenElement ? "Exit Full Screen" : "Full Screen";
     });
     searchInput.addEventListener("input", () => {
-      if (isSearchMode && !searchInput.value.trim()) {
-        loadDir(currentPath);
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
+      const q = searchInput.value.trim();
+      isSearchMode = false;
+      searchResults = [];
+      applyFilter();
+      if (q.length >= 1) {
+        searchDebounceTimer = setTimeout(() => {
+          searchDebounceTimer = null;
+          runDeepSearch();
+        }, 280);
       } else {
-        applyFilter();
+        activeSearchSeq++;
       }
     });
     searchInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
+        if (searchDebounceTimer) {
+          clearTimeout(searchDebounceTimer);
+          searchDebounceTimer = null;
+        }
         runDeepSearch();
       }
     });
-    deepSearchBtn.onclick = () => runDeepSearch();
+    deepSearchBtn.onclick = () => {
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
+      runDeepSearch();
+    };
     clearSearchBtn.onclick = () => {
-      const hadDeep = isSearchMode;
+      if (searchDebounceTimer) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
+      activeSearchSeq++;
       searchInput.value = "";
-      if (hadDeep) loadDir(currentPath);
-      else applyFilter();
+      isSearchMode = false;
+      searchResults = [];
+      applyFilter();
     };
 
     deviceSelect.onchange = () => {

@@ -124,9 +124,9 @@ object FileManagerHelper {
             val queue = ArrayDeque<Pair<File, Int>>()
             queue.add(startDir to 0)
 
-            val maxResults = 120
-            val maxDepth = 8
-            val deadlineMs = System.currentTimeMillis() + 3500L
+            val maxResults = 200
+            val maxDepth = 12
+            val deadlineMs = System.currentTimeMillis() + 6000L
             var truncated = false
 
             while (queue.isNotEmpty()) {
@@ -143,7 +143,7 @@ object FileManagerHelper {
                     } else {
                         rel.ifEmpty { child.name }
                     }
-                    if (child.name.lowercase().contains(query)) {
+                    if (displayName.lowercase().contains(query)) {
                         entries.put(
                             JSONObject()
                                 .put("name", displayName)

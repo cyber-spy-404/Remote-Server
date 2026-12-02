@@ -963,7 +963,7 @@ class MainActivity : AppCompatActivity() {
         if (intent?.getBooleanExtra(MirroringService.EXTRA_RESUME_PROMPT, false) == true) {
             intent.removeExtra(MirroringService.EXTRA_RESUME_PROMPT)
             val state = MirroringService.state.value
-            if (state.isRunning && (state.isPaused || state.captureMode == "Auto-Resume")) {
+            if (!state.isRunning || state.isPaused || state.captureMode == "Auto-Resume") {
                 requestMediaProjection()
             }
         }

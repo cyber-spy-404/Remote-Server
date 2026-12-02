@@ -240,6 +240,9 @@ class MirroringService : Service() {
     private var hasAutoPromptedForUnlock: Boolean = false
 
     @Volatile
+    private var pendingPlaybackAudioOnProjection: Boolean = false
+
+    @Volatile
     private var screenWidth: Int = 1080
 
     @Volatile
@@ -582,10 +585,18 @@ class MirroringService : Service() {
             } else {
                 pauseCaptureOnSystemStop()
             }
-        } else if (wasRelayAlreadyConnected) {
-            broadcastStatusText("CAPTURE_RESUMED")
-            val touchActive = _state.value.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
-            broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+        } else {
+            if (wasRelayAlreadyConnected) {
+                broadcastStatusText("CAPTURE_RESUMED")
+                val touchActive = _state.value.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+                broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+            }
+            if (pendingPlaybackAudioOnProjection) {
+                pendingPlaybackAudioOnProjection = false
+                serviceScope.launch {
+                    mediaHelper.startAudioCapture("playback", projection, _state.value.remoteAudioInEnabled)
+                }
+            }
         }
 
         scheduleIpCheck("Screen Session Started", delayMs = 0L)
@@ -667,6 +678,12 @@ class MirroringService : Service() {
         broadcastStatusText("CAPTURE_RESUMED")
         val touchActive = _state.value.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
         broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+        if (pendingPlaybackAudioOnProjection) {
+            pendingPlaybackAudioOnProjection = false
+            serviceScope.launch {
+                mediaHelper.startAudioCapture("playback", projection, _state.value.remoteAudioInEnabled)
+            }
+        }
     }
 
     private fun pauseCaptureOnSystemStop() {
@@ -1359,10 +1376,45 @@ class MirroringService : Service() {
                     return
                 }
                 "audio_in" -> {
-                    val mode = obj.optString("mode", "off")
-                    serviceScope.launch {
-                        mediaHelper.startAudioCapture(mode, mediaProjection, current.remoteAudioInEnabled)
+                    val mode = obj.optString("mode", "off").lowercase().trim()
+                    if (mode != "playback") {
+                        pendingPlaybackAudioOnProjection = false
+                        serviceScope.launch {
+                            mediaHelper.startAudioCapture(mode, mediaProjection, current.remoteAudioInEnabled)
+                        }
+                        return
                     }
+                    val activeProj = mediaProjection
+                    if (activeProj != null) {
+                        pendingPlaybackAudioOnProjection = false
+                        serviceScope.launch {
+                            mediaHelper.startAudioCapture("playback", activeProj, current.remoteAudioInEnabled)
+                        }
+                        return
+                    }
+                    if (!current.remoteAudioInEnabled ||
+                        !MediaStreamHelper.hasAudioPermission(this) ||
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                    ) {
+                        serviceScope.launch {
+                            mediaHelper.startAudioCapture("playback", null, current.remoteAudioInEnabled)
+                        }
+                        return
+                    }
+                    pendingPlaybackAudioOnProjection = true
+                    val launched = UiAutomationService.launchActivityFromAccessibility(
+                        Intent(this, MainActivity::class.java).apply {
+                            putExtra(EXTRA_RESUME_PROMPT, true)
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                        }
+                    )
+                    broadcastStatusText(
+                        if (launched) {
+                            "AUDIO_ERR:Accept 'Start Screen Share' on phone to enable Device Audio (or select Phone Mic)"
+                        } else {
+                            "AUDIO_ERR:Tap 'Start Screen Share' in phone app for Device Audio (or select Phone Mic)"
+                        }
+                    )
                     return
                 }
             }
@@ -1433,6 +1485,7 @@ class MirroringService : Service() {
         holdsCameraFgs = false
         holdsMicFgs = false
         hasAutoPromptedForUnlock = false
+        pendingPlaybackAudioOnProjection = false
 
         _state.value = _state.value.copy(
             isServiceAlive = false,
