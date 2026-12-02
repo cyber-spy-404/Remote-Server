@@ -61,7 +61,14 @@
       align-items: center;
       gap: 12px;
       width: 100%;
-      max-width: 1280px;
+      max-width: none;
+    }
+    :fullscreen #screen-canvas {
+      max-height: 91vh;
+      max-width: 98vw;
+    }
+    :fullscreen #camera-canvas {
+      max-height: 85vh;
     }
     .toolbar {
       display: flex;
@@ -188,6 +195,7 @@
         </select>
         <button id="talk-btn" type="button" class="secondary">Talk: Off</button>
         <button id="files-btn" type="button" class="secondary">Files</button>
+        <button id="fullscreen-btn" type="button" class="secondary">Full Screen</button>
         <button type="button" class="secondary" data-action="back">Back</button>
         <button type="button" class="secondary" data-action="home">Home</button>
         <button type="button" class="secondary" data-action="recents">Recents</button>
@@ -215,6 +223,7 @@
     const audioInSelect = document.getElementById("audio-in-select");
     const talkBtn = document.getElementById("talk-btn");
     const filesBtn = document.getElementById("files-btn");
+    const fullscreenBtn = document.getElementById("fullscreen-btn");
     const reconnectBtn = document.getElementById("reconnect-btn");
     const disconnectBtn = document.getElementById("disconnect-btn");
     const canvas = document.getElementById("screen-canvas");
@@ -710,6 +719,22 @@
     reconnectBtn.addEventListener("click", () => {
       manualDisconnect = false;
       connectStream();
+    });
+
+    fullscreenBtn.addEventListener("click", async () => {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch (_err) {
+        statusText.textContent = "Fullscreen blocked by browser";
+      }
+    });
+
+    document.addEventListener("fullscreenchange", () => {
+      fullscreenBtn.textContent = document.fullscreenElement ? "Exit Full Screen" : "Full Screen";
     });
 
     canvas.addEventListener("pointerdown", (e) => {

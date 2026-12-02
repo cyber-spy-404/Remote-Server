@@ -1230,6 +1230,15 @@ class MirroringService : Service() {
             respondFileOp(call, res)
         }
 
+        get("/api/search") {
+            if (!authorizeFileCall(call)) return@get
+            val res = FileManagerHelper.search(
+                call.request.queryParameters["path"],
+                call.request.queryParameters["q"]
+            )
+            respondFileOp(call, res)
+        }
+
         get("/api/read") {
             if (!authorizeFileCall(call)) return@get
             val res = FileManagerHelper.read(call.request.queryParameters["path"], forRelay = false)

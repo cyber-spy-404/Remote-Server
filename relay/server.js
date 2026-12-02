@@ -216,6 +216,12 @@ async function handleFileApi(req, res, parsedUrl) {
     let rpcPayload = null;
     if (req.method === "GET" && urlPath === "/api/list") {
       rpcPayload = { op: "list", path: parsedUrl.searchParams.get("path") || "" };
+    } else if (req.method === "GET" && urlPath === "/api/search") {
+      rpcPayload = {
+        op: "search",
+        path: parsedUrl.searchParams.get("path") || "",
+        q: parsedUrl.searchParams.get("q") || "",
+      };
     } else if (req.method === "GET" && urlPath === "/api/read") {
       rpcPayload = { op: "read", path: parsedUrl.searchParams.get("path") || "" };
     } else if (req.method === "POST" && urlPath === "/api/write") {

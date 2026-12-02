@@ -74,7 +74,19 @@
       flex-direction: column;
       gap: 12px;
       width: 100%;
-      max-width: 1040px;
+      max-width: none;
+    }
+    .search-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    .search-bar input[type="search"] {
+      flex: 1 1 260px;
+      min-height: 44px;
+      width: auto;
     }
     .topbar, .actions-bar {
       display: flex;
@@ -123,6 +135,7 @@
       border: 1px solid var(--border);
       border-radius: 12px;
       overflow-x: auto;
+      width: 100%;
     }
     table {
       width: 100%;
@@ -130,9 +143,26 @@
       font-size: 0.9rem;
     }
     th, td {
-      padding: 10px 12px;
+      padding: 10px 10px;
       text-align: left;
       border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    .name-btn {
+      background: transparent;
+      border: none;
+      color: var(--text);
+      padding: 4px 0;
+      min-height: 32px;
+      text-align: left;
+      font-weight: 500;
+      white-space: normal;
+      word-break: break-word;
+    }
+    .row-actions button {
+      min-height: 36px;
+      padding: 6px 10px;
+      font-size: 0.8125rem;
     }
     th {
       color: var(--muted);
@@ -147,15 +177,6 @@
       white-space: nowrap;
     }
     tr:last-child td { border-bottom: none; }
-    .name-btn {
-      background: transparent;
-      border: none;
-      color: var(--text);
-      padding: 4px 0;
-      min-height: 32px;
-      text-align: left;
-      font-weight: 500;
-    }
     .name-btn:hover { color: #93c5fd; text-decoration: underline; }
     .modal-backdrop {
       display: none;
@@ -230,6 +251,7 @@
         <select id="device-select" aria-label="Select connected device" style="display: none;"></select>
         <button id="screen-btn" type="button" class="secondary">Screen</button>
         <button id="camera-btn" type="button" class="secondary">Camera</button>
+        <button id="fullscreen-btn" type="button" class="secondary">Full Screen</button>
         <button id="up-btn" type="button" class="secondary">Up</button>
         <button id="refresh-btn" type="button" class="secondary">Refresh</button>
       </div>
@@ -245,6 +267,12 @@
         <input id="install-apk-input" type="file" accept=".apk,application/vnd.android.package-archive" hidden />
       </div>
       <span id="status-msg" class="status" aria-live="polite">Ready</span>
+    </div>
+
+    <div class="actions-bar search-bar">
+      <input id="search-input" type="search" placeholder="Search files or folders (live filter, Enter for all subfolders)..." aria-label="Search files and folders" />
+      <button id="deep-search-btn" type="button" class="secondary">Search Subfolders</button>
+      <button id="clear-search-btn" type="button" class="secondary">Clear</button>
     </div>
 
     <div class="table-wrap">
@@ -281,8 +309,12 @@
     const deviceSelect = document.getElementById("device-select");
     const screenBtn = document.getElementById("screen-btn");
     const cameraBtn = document.getElementById("camera-btn");
+    const fullscreenBtn = document.getElementById("fullscreen-btn");
     const upBtn = document.getElementById("up-btn");
     const refreshBtn = document.getElementById("refresh-btn");
+    const searchInput = document.getElementById("search-input");
+    const deepSearchBtn = document.getElementById("deep-search-btn");
+    const clearSearchBtn = document.getElementById("clear-search-btn");
     const mkdirBtn = document.getElementById("mkdir-btn");
     const newfileBtn = document.getElementById("newfile-btn");
     const uploadBtn = document.getElementById("upload-btn");
@@ -298,6 +330,8 @@
     const editorSave = document.getElementById("editor-save");
 
     let currentPath = "";
+    let currentEntries = [];
+    let isSearchMode = false;
     let selectedDeviceId = (new URLSearchParams(location.search).get("device") || "").trim();
 
     function syncUrlDeviceParam(id) {
@@ -455,6 +489,7 @@
 
     async function loadDir(path) {
       statusMsg.textContent = "Loading...";
+      isSearchMode = false;
       try {
         const res = await apiFetch(`/api/list?path=${encodeURIComponent(path)}`);
         const data = await res.json();
@@ -465,10 +500,10 @@
           return;
         }
         currentPath = data.path || "";
+        currentEntries = data.entries || [];
         renderBreadcrumbs();
         upBtn.disabled = !currentPath;
-        renderEntries(data.entries || []);
-        statusMsg.textContent = `${(data.entries || []).length} item(s)`;
+        applyFilter();
       } catch (err) {
         const msg = `Request failed: ${err.message}`;
         statusMsg.textContent = msg;
@@ -476,14 +511,65 @@
       }
     }
 
-    function renderEntries(entries) {
+    function applyFilter() {
+      const q = searchInput.value.trim().toLowerCase();
+      if (!q) {
+        renderEntries(currentEntries);
+        statusMsg.textContent = `${currentEntries.length} item(s)`;
+        return;
+      }
+      const filtered = currentEntries.filter((entry) =>
+        entry.name.toLowerCase().includes(q) || (entry.path || "").toLowerCase().includes(q)
+      );
+      renderEntries(filtered, q);
+      statusMsg.textContent = isSearchMode
+        ? `${filtered.length} search match(es) for "${searchInput.value.trim()}"`
+        : `${filtered.length} of ${currentEntries.length} item(s) match "${searchInput.value.trim()}"`;
+    }
+
+    async function runDeepSearch() {
+      const rawQuery = searchInput.value.trim();
+      if (!rawQuery) {
+        isSearchMode = false;
+        applyFilter();
+        return;
+      }
+      statusMsg.textContent = `Searching subfolders for "${rawQuery}"...`;
+      try {
+        const res = await apiFetch(
+          `/api/search?path=${encodeURIComponent(currentPath)}&q=${encodeURIComponent(rawQuery)}`
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          isSearchMode = false;
+          applyFilter();
+          if (res.status === 404 || /Unknown/i.test(data.error || "")) {
+            statusMsg.textContent = `${statusMsg.textContent} (Update phone app for subfolder search)`;
+          } else {
+            statusMsg.textContent = data.error || `Search error ${res.status}`;
+          }
+          return;
+        }
+        isSearchMode = true;
+        currentEntries = data.entries || [];
+        applyFilter();
+        if (data.truncated) {
+          statusMsg.textContent += " (first 120 shown)";
+        }
+      } catch (err) {
+        isSearchMode = false;
+        applyFilter();
+      }
+    }
+
+    function renderEntries(entries, activeQuery = "") {
       fileRows.innerHTML = "";
       if (entries.length === 0) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
         td.colSpan = 4;
         td.className = "empty-state";
-        td.textContent = "This folder is empty.";
+        td.textContent = activeQuery ? `No matches for "${activeQuery}".` : "This folder is empty.";
         tr.appendChild(td);
         fileRows.appendChild(tr);
         return;
@@ -659,6 +745,40 @@
 
     screenBtn.onclick = () => openRemoteViewer();
     cameraBtn.onclick = () => openRemoteViewer("back");
+    fullscreenBtn.onclick = async () => {
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch (_err) {
+        statusMsg.textContent = "Fullscreen blocked by browser";
+      }
+    };
+    document.addEventListener("fullscreenchange", () => {
+      fullscreenBtn.textContent = document.fullscreenElement ? "Exit Full Screen" : "Full Screen";
+    });
+    searchInput.addEventListener("input", () => {
+      if (isSearchMode && !searchInput.value.trim()) {
+        loadDir(currentPath);
+      } else {
+        applyFilter();
+      }
+    });
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runDeepSearch();
+      }
+    });
+    deepSearchBtn.onclick = () => runDeepSearch();
+    clearSearchBtn.onclick = () => {
+      const hadDeep = isSearchMode;
+      searchInput.value = "";
+      if (hadDeep) loadDir(currentPath);
+      else applyFilter();
+    };
 
     deviceSelect.onchange = () => {
       selectedDeviceId = deviceSelect.value;

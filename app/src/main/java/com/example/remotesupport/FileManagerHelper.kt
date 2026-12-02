@@ -107,6 +107,77 @@ object FileManagerHelper {
         }
     }
 
+    fun search(rawPath: String?, rawQuery: String?): FileOpResult {
+        return try {
+            val query = (rawQuery ?: "").trim().lowercase()
+            if (query.isEmpty()) {
+                return FileOpResult(400, errorJson("Search query is required"))
+            }
+            val root = storageRoot()
+            val startDir = resolveSafePath(rawPath)
+            if (!startDir.exists() || !startDir.isDirectory) {
+                return FileOpResult(404, errorJson("Search directory not found"))
+            }
+
+            val baseRel = relativeOf(startDir, root)
+            val entries = JSONArray()
+            val queue = ArrayDeque<Pair<File, Int>>()
+            queue.add(startDir to 0)
+
+            val maxResults = 120
+            val maxDepth = 8
+            val deadlineMs = System.currentTimeMillis() + 3500L
+            var truncated = false
+
+            while (queue.isNotEmpty()) {
+                if (System.currentTimeMillis() > deadlineMs || entries.length() >= maxResults) {
+                    truncated = true
+                    break
+                }
+                val (dir, depth) = queue.removeFirst()
+                val children = dir.listFiles() ?: continue
+                for (child in children) {
+                    val rel = relativeOf(child, root)
+                    val displayName = if (baseRel.isNotEmpty() && rel.startsWith("$baseRel/")) {
+                        rel.removePrefix("$baseRel/")
+                    } else {
+                        rel.ifEmpty { child.name }
+                    }
+                    if (child.name.lowercase().contains(query)) {
+                        entries.put(
+                            JSONObject()
+                                .put("name", displayName)
+                                .put("path", rel)
+                                .put("isDir", child.isDirectory)
+                                .put("size", if (child.isFile) child.length() else 0L)
+                                .put("modifiedMs", child.lastModified())
+                        )
+                        if (entries.length() >= maxResults) {
+                            truncated = true
+                            break
+                        }
+                    }
+                    if (child.isDirectory && depth < maxDepth) {
+                        queue.addLast(child to (depth + 1))
+                    }
+                }
+            }
+
+            val body = JSONObject()
+                .put("ok", true)
+                .put("path", baseRel)
+                .put("query", rawQuery?.trim() ?: "")
+                .put("truncated", truncated)
+                .put("entries", entries)
+                .toString()
+            FileOpResult(200, jsonBody = body)
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Search failed"))
+        }
+    }
+
     fun read(rawPath: String?, forRelay: Boolean = false): FileOpResult {
         return try {
             val target = resolveSafePath(rawPath)
@@ -351,6 +422,7 @@ object FileManagerHelper {
         val op = req.optString("op", "")
         val result = when (op) {
             "list" -> list(req.optString("path", ""))
+            "search" -> search(req.optString("path", ""), req.optString("q", ""))
             "read" -> read(req.optString("path", ""), forRelay = true)
             "write" -> {
                 val b64 = req.optString("dataBase64", "")
