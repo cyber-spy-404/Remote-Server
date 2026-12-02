@@ -20,7 +20,18 @@ object NetworkHelper {
     private const val KEY_RELAY_URL = "relay_url"
     private const val KEY_DEVICE_ID = "device_uid"
     private const val KEY_DEVICE_NAME = "device_name"
+    private const val KEY_ALWAYS_ON_FILES = "always_on_files"
     private const val FALLBACK_RELAY_URL = "https://remote-support-relay.onrender.com"
+
+    fun isAlwaysOnFilesEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_ALWAYS_ON_FILES, true)
+    }
+
+    fun setAlwaysOnFilesEnabled(context: Context, enabled: Boolean) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_ALWAYS_ON_FILES, enabled).apply()
+    }
 
     fun getOrCreateDeviceId(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

@@ -283,7 +283,12 @@
       for (const dev of list) {
         const opt = document.createElement("option");
         opt.value = dev.id;
-        opt.textContent = dev.paused ? `${dev.name} (Paused)` : dev.name;
+        const suffix = dev.paused
+          ? " (Paused)"
+          : dev.screenSharing === false
+            ? " (Files Ready)"
+            : "";
+        opt.textContent = `${dev.name}${suffix}`;
         if (dev.id === selectedDeviceId || dev.name.toLowerCase() === selectedDeviceId.toLowerCase()) {
           opt.selected = true;
           selectedDeviceId = dev.id;
@@ -498,6 +503,9 @@
 
           if (text === "AUTH_OK") {
             statusText.textContent = "Connected";
+          } else if (text === "SCREEN_IDLE") {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            statusText.textContent = "Files & Relay Online — Screen sharing idle on phone";
           } else if (text === "SELECT_DEVICE") {
             statusText.textContent = "Multiple phones connected — pick a device above";
           } else if (text === "CAPTURE_PAUSED") {

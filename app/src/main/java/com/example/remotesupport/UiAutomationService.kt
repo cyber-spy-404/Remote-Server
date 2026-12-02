@@ -156,13 +156,25 @@ class UiAutomationService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        if (MirroringService.state.value.isRunning) {
+        val state = MirroringService.state.value
+        if (state.isRunning || state.isServiceAlive) {
             try {
                 startService(Intent(this, MirroringService::class.java).apply {
                     action = MirroringService.ACTION_REFRESH_TOUCH
                 })
             } catch (_: Exception) {
                 // Ignore if service is not running in foreground yet
+            }
+        } else if (NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+            try {
+                androidx.core.content.ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_START_BACKGROUND
+                    }
+                )
+            } catch (_: Exception) {
+                // Ignore background start restriction if device is locked/not ready
             }
         }
     }

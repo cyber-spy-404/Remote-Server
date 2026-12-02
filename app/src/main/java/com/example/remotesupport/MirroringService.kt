@@ -95,10 +95,12 @@ import kotlin.math.max
 import kotlin.math.min
 
 data class MirrorState(
+    val isServiceAlive: Boolean = false,
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
     val captureMode: String = "Idle",
     val deviceName: String = "",
+    val alwaysOnFiles: Boolean = true,
     val viewerCount: Int = 0,
     val remoteTouchEnabled: Boolean = true,
     val remoteFilesEnabled: Boolean = true,
@@ -115,7 +117,9 @@ data class MirrorState(
 class MirroringService : Service() {
 
     companion object {
+        const val ACTION_START_BACKGROUND = "com.example.remotesupport.ACTION_START_BACKGROUND"
         const val ACTION_START = "com.example.remotesupport.ACTION_START"
+        const val ACTION_STOP_MIRRORING = "com.example.remotesupport.ACTION_STOP_MIRRORING"
         const val ACTION_STOP = "com.example.remotesupport.ACTION_STOP"
         const val ACTION_REFRESH_LOCKS = "com.example.remotesupport.ACTION_REFRESH_LOCKS"
         const val ACTION_REFRESH_RELAY = "com.example.remotesupport.ACTION_REFRESH_RELAY"
@@ -222,6 +226,9 @@ class MirroringService : Service() {
     private var lastCapturedFrameTimeMs: Long = 0L
 
     @Volatile
+    private var relayReconnectAttempt: Int = 0
+
+    @Volatile
     private var hasAutoPromptedForUnlock: Boolean = false
 
     @Volatile
@@ -273,7 +280,11 @@ class MirroringService : Service() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            scheduleIpCheck("Network changed")
+            relayReconnectAttempt = 0
+            scheduleIpCheck("Network connected")
+            if (!relayConnected && isServiceOrSessionActive()) {
+                scheduleRelayReconnect(delayMs = 500L)
+            }
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
@@ -316,25 +327,48 @@ class MirroringService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun isServiceOrSessionActive(): Boolean =
+        _state.value.isServiceAlive || _state.value.isRunning
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val alwaysOn = NetworkHelper.isAlwaysOnFilesEnabled(this)
+        val stickyMode = if (alwaysOn) START_STICKY else START_NOT_STICKY
+
         when (intent?.action) {
+            null -> {
+                // System restarted sticky service after memory trim or process restart
+                if (alwaysOn) {
+                    startBackgroundService()
+                } else {
+                    stopSelf()
+                }
+                return stickyMode
+            }
+            ACTION_START_BACKGROUND -> {
+                startBackgroundService()
+                return stickyMode
+            }
+            ACTION_STOP_MIRRORING -> {
+                stopScreenShareOnly()
+                return if (NetworkHelper.isAlwaysOnFilesEnabled(this)) START_STICKY else START_NOT_STICKY
+            }
             ACTION_STOP -> {
                 stopMirroring()
                 return START_NOT_STICKY
             }
             ACTION_REFRESH_LOCKS -> {
                 val current = _state.value
-                if (current.isRunning) {
-                    acquireKeepAliveLocks(screenAwake = !current.isPaused && current.keepScreenAwake)
+                if (current.isRunning || current.isServiceAlive) {
+                    acquireKeepAliveLocks(screenAwake = current.isRunning && !current.isPaused && current.keepScreenAwake)
                 }
-                return START_NOT_STICKY
+                return stickyMode
             }
             ACTION_REFRESH_RELAY -> {
-                if (_state.value.isRunning && !isStopping) {
+                if (!isStopping && isServiceOrSessionActive()) {
                     disconnectRelay()
                     connectRelayIfConfigured()
                 }
-                return START_NOT_STICKY
+                return stickyMode
             }
             ACTION_REFRESH_TOUCH -> {
                 val current = _state.value
@@ -344,7 +378,7 @@ class MirroringService : Service() {
                     val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
                     broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
                 }
-                return START_NOT_STICKY
+                return stickyMode
             }
             ACTION_REFRESH_MEDIA -> {
                 val current = _state.value
@@ -357,7 +391,7 @@ class MirroringService : Service() {
                 if (!current.remoteCameraEnabled) {
                     mediaHelper.stopCamera()
                 }
-                return START_NOT_STICKY
+                return stickyMode
             }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -368,17 +402,34 @@ class MirroringService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
-                    if (!_state.value.isRunning) stopSelf()
-                    return START_NOT_STICKY
+                    if (!isServiceOrSessionActive()) stopSelf()
+                    return stickyMode
                 }
                 if (_state.value.isRunning) {
                     resumeCapture(resultCode, resultData)
                 } else {
                     startMirroring(resultCode, resultData)
                 }
+                return stickyMode
             }
         }
-        return START_NOT_STICKY
+        return stickyMode
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (NetworkHelper.isAlwaysOnFilesEnabled(this) && !isStopping) {
+            try {
+                ContextCompat.startForegroundService(
+                    applicationContext,
+                    Intent(applicationContext, MirroringService::class.java).apply {
+                        action = ACTION_START_BACKGROUND
+                    }
+                )
+            } catch (_: Exception) {
+                // Keep existing foreground state alive via START_STICKY
+            }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -411,6 +462,65 @@ class MirroringService : Service() {
         projection.registerCallback(callback, mainHandler)
     }
 
+    private fun startBackgroundService() {
+        isStopping = false
+        createNotificationChannel()
+        val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            buildBackgroundNotification(),
+            dataSyncType
+        )
+        ensureCoreInfrastructure()
+        val cur = _state.value
+        if (!cur.isRunning) {
+            _state.value = cur.copy(
+                isServiceAlive = true,
+                alwaysOnFiles = NetworkHelper.isAlwaysOnFilesEnabled(this),
+                captureMode = "Files & Relay Ready",
+                lastError = null
+            )
+            broadcastStatusText("SCREEN_IDLE")
+        }
+        scheduleIpCheck("File & Relay Service Active", delayMs = 0L)
+    }
+
+    @Synchronized
+    private fun ensureCoreInfrastructure() {
+        acquireKeepAliveLocks(
+            screenAwake = _state.value.isRunning && !_state.value.isPaused && _state.value.keepScreenAwake
+        )
+        registerScreenStateReceiver()
+        registerNetworkMonitor()
+
+        if (ktorServer == null || fileServer == null) {
+            val htmlContent = assets.open("index.html").bufferedReader().use { it.readText() }
+            val filesHtmlContent = assets.open("files.html").bufferedReader().use { it.readText() }
+            if (ktorServer == null) {
+                startKtorServerAsync(htmlContent, filesHtmlContent)
+            }
+            if (fileServer == null) {
+                startFileServerAsync(filesHtmlContent)
+            }
+        }
+
+        val ips = NetworkHelper.getLocalIpv4Addresses()
+        _state.value = _state.value.copy(
+            isServiceAlive = true,
+            alwaysOnFiles = NetworkHelper.isAlwaysOnFilesEnabled(this),
+            addresses = ips
+        )
+
+        if (!relayConnected && relayReconnectJob?.isActive != true) {
+            connectRelayIfConfigured()
+        }
+    }
+
     private fun startMirroring(resultCode: Int, resultData: Intent) {
         if (_state.value.isRunning) return
         isStopping = false
@@ -427,33 +537,28 @@ class MirroringService : Service() {
         val projection = projectionManager.getMediaProjection(resultCode, resultData)
         if (projection == null) {
             _state.value = _state.value.copy(lastError = "Failed to acquire MediaProjection.")
-            stopMirroring()
+            if (!NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+                stopMirroring()
+            } else {
+                startBackgroundService()
+            }
             return
         }
 
         mediaProjection = projection
         attachProjectionCallback(projection)
 
-        acquireKeepAliveLocks(screenAwake = _state.value.keepScreenAwake)
-        registerScreenStateReceiver()
-
-        val htmlContent = assets.open("index.html").bufferedReader().use { it.readText() }
-        val filesHtmlContent = assets.open("files.html").bufferedReader().use { it.readText() }
-        startKtorServerAsync(htmlContent, filesHtmlContent)
-        startFileServerAsync(filesHtmlContent)
-
-        val initialIps = NetworkHelper.getLocalIpv4Addresses()
-        lastReportedIps = emptySet()
+        val wasRelayAlreadyConnected = relayConnected
         _state.value = _state.value.copy(
+            isServiceAlive = true,
             isRunning = true,
             isPaused = false,
             captureMode = "MediaProjection",
-            viewerCount = 0,
-            addresses = initialIps,
-            relayStatus = null,
-            webhookStatus = null,
+            alwaysOnFiles = NetworkHelper.isAlwaysOnFilesEnabled(this),
             lastError = null
         )
+        ensureCoreInfrastructure()
+        lastReportedIps = emptySet()
 
         if (!startScreenCapture(projection)) {
             if (UiAutomationService.canTakeScreenshot()) {
@@ -461,11 +566,52 @@ class MirroringService : Service() {
             } else {
                 pauseCaptureOnSystemStop()
             }
+        } else if (wasRelayAlreadyConnected) {
+            broadcastStatusText("CAPTURE_RESUMED")
+            val touchActive = _state.value.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+            broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
         }
 
-        registerNetworkMonitor()
-        connectRelayIfConfigured()
-        scheduleIpCheck("Session started", delayMs = 0L)
+        scheduleIpCheck("Screen Session Started", delayMs = 0L)
+    }
+
+    private fun stopScreenShareOnly() {
+        if (!NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+            stopMirroring()
+            return
+        }
+        pendingUnlockCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingUnlockCheckRunnable = null
+        stopAccessibilityCapture()
+        screenWatchdogJob?.cancel()
+        screenWatchdogJob = null
+        mediaHelper.stopAll()
+        teardownCaptureOnly()
+        latestJpegBytes = null
+        hasAutoPromptedForUnlock = false
+        acquireKeepAliveLocks(screenAwake = false)
+
+        val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            buildBackgroundNotification(),
+            dataSyncType
+        )
+
+        _state.value = _state.value.copy(
+            isServiceAlive = true,
+            isRunning = false,
+            isPaused = false,
+            captureMode = "Files & Relay Ready",
+            alwaysOnFiles = true,
+            lastError = null
+        )
+        broadcastStatusText("SCREEN_IDLE")
     }
 
     private fun resumeCapture(resultCode: Int, resultData: Intent) {
@@ -917,10 +1063,11 @@ class MirroringService : Service() {
                             forceNextFrame = true
                             try {
                                 send(Frame.Text("AUTH_OK"))
-                                if (_state.value.isPaused) {
-                                    send(Frame.Text("CAPTURE_PAUSED"))
-                                } else {
-                                    sendTouchStatus(this)
+                                val cur = _state.value
+                                when {
+                                    !cur.isRunning -> send(Frame.Text("SCREEN_IDLE"))
+                                    cur.isPaused -> send(Frame.Text("CAPTURE_PAUSED"))
+                                    else -> sendTouchStatus(this)
                                 }
                                 send(Frame.Text("AUDIO_IN:${mediaHelper.activeAudioInMode.uppercase()}"))
                                 send(
@@ -1228,6 +1375,7 @@ class MirroringService : Service() {
         hasAutoPromptedForUnlock = false
 
         _state.value = _state.value.copy(
+            isServiceAlive = false,
             isRunning = false,
             isPaused = false,
             captureMode = "Idle",
@@ -1406,15 +1554,14 @@ class MirroringService : Service() {
         ipNotifyJob?.cancel()
         ipNotifyJob = serviceScope.launch {
             if (delayMs > 0L) delay(delayMs)
-            if (isStopping || !_state.value.isRunning) return@launch
+            if (isStopping || !isServiceOrSessionActive()) return@launch
 
             val currentIps = NetworkHelper.getLocalIpv4Addresses()
             _state.value = _state.value.copy(addresses = currentIps)
-            if (currentIps.isEmpty()) return@launch
-
             if (!relayConnected && NetworkHelper.getSavedRelayUrl(this@MirroringService).isNotEmpty()) {
                 connectRelayIfConfigured()
             }
+            if (currentIps.isEmpty()) return@launch
 
             val currentSet = currentIps.toSet()
             if (currentSet == lastReportedIps) return@launch
@@ -1451,7 +1598,7 @@ class MirroringService : Service() {
 
     @Synchronized
     private fun connectRelayIfConfigured() {
-        if (isStopping || !_state.value.isRunning) return
+        if (isStopping || !isServiceOrSessionActive()) return
         val rawUrl = NetworkHelper.getSavedRelayUrl(this)
         if (rawUrl.isEmpty()) {
             _state.value = _state.value.copy(relayStatus = null)
@@ -1473,11 +1620,12 @@ class MirroringService : Service() {
         val request = Request.Builder().url(wsUrl).build()
         relaySocket = relayClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (isStopping || !_state.value.isRunning) {
+                if (isStopping || !isServiceOrSessionActive()) {
                     webSocket.close(1000, "Session stopped")
                     return
                 }
                 relayConnected = true
+                relayReconnectAttempt = 0
                 forceNextFrame = true
                 val current = _state.value
                 val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
@@ -1487,11 +1635,14 @@ class MirroringService : Service() {
                     .put("type", "hello")
                     .put("deviceId", deviceId)
                     .put("name", localName)
+                    .put("screenSharing", current.isRunning)
                     .put("paused", current.isPaused)
                     .put("touch", touchActive)
                     .toString()
                 webSocket.send(hello)
-                latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
+                if (current.isRunning) {
+                    latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
+                }
                 _state.value = _state.value.copy(
                     deviceName = localName,
                     relayStatus = "Relay connected ($localName)"
@@ -1511,11 +1662,13 @@ class MirroringService : Service() {
                         relayHasViewers = true
                         forceNextFrame = true
                         val current = _state.value
-                        if (current.isPaused) {
-                            webSocket.send("CAPTURE_PAUSED")
-                        } else {
-                            val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
-                            webSocket.send(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+                        when {
+                            !current.isRunning -> webSocket.send("SCREEN_IDLE")
+                            current.isPaused -> webSocket.send("CAPTURE_PAUSED")
+                            else -> {
+                                val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+                                webSocket.send(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+                            }
                         }
                         webSocket.send("AUDIO_IN:${mediaHelper.activeAudioInMode.uppercase()}")
                         webSocket.send(
@@ -1525,7 +1678,9 @@ class MirroringService : Service() {
                                 "CAMERA_ON:${mediaHelper.activeCameraMode}"
                             }
                         )
-                        latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
+                        if (current.isRunning) {
+                            latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
+                        }
                     }
                     "NO_VIEWERS" -> {
                         relayHasViewers = false
@@ -1573,7 +1728,7 @@ class MirroringService : Service() {
                     relaySocket = null
                     relayConnected = false
                     relayHasViewers = false
-                    if (!isStopping && _state.value.isRunning) {
+                    if (!isStopping && isServiceOrSessionActive()) {
                         _state.value = _state.value.copy(relayStatus = "Relay closed — retrying...")
                         scheduleRelayReconnect()
                     }
@@ -1585,7 +1740,7 @@ class MirroringService : Service() {
                     relaySocket = null
                     relayConnected = false
                     relayHasViewers = false
-                    if (!isStopping && _state.value.isRunning) {
+                    if (!isStopping && isServiceOrSessionActive()) {
                         _state.value = _state.value.copy(relayStatus = "Relay retrying (${t.message ?: "offline"})...")
                         scheduleRelayReconnect()
                     }
@@ -1595,11 +1750,12 @@ class MirroringService : Service() {
     }
 
     @Synchronized
-    private fun scheduleRelayReconnect() {
-        if (isStopping || !_state.value.isRunning) return
+    private fun scheduleRelayReconnect(delayMs: Long? = null) {
+        if (isStopping || !isServiceOrSessionActive()) return
         relayReconnectJob?.cancel()
+        val waitMs = delayMs ?: if (relayReconnectAttempt++ < 3) 2500L else 6000L
         relayReconnectJob = serviceScope.launch {
-            delay(2500L)
+            delay(waitMs)
             connectRelayIfConfigured()
         }
     }
@@ -1639,6 +1795,35 @@ class MirroringService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
+    private fun buildBackgroundNotification(): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopServiceIntent = PendingIntent.getService(
+            this,
+            4,
+            Intent(this, MirroringService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Remote Support • File Access Online")
+            .setContentText("Relay & port $FILE_SERVER_PORT files active in background")
+            .setSmallIcon(R.drawable.ic_stat_remote)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Stop Service",
+                stopServiceIntent
+            )
+            .build()
+    }
+
     private fun buildNotification(autoResumed: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
@@ -1650,7 +1835,7 @@ class MirroringService : Service() {
         val stopIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, MirroringService::class.java).apply { action = ACTION_STOP },
+            Intent(this, MirroringService::class.java).apply { action = ACTION_STOP_MIRRORING },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
@@ -1703,7 +1888,7 @@ class MirroringService : Service() {
         val stopIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, MirroringService::class.java).apply { action = ACTION_STOP },
+            Intent(this, MirroringService::class.java).apply { action = ACTION_STOP_MIRRORING },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 

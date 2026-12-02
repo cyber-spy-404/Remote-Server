@@ -404,7 +404,12 @@
         for (const dev of list) {
           const opt = document.createElement("option");
           opt.value = dev.id;
-          opt.textContent = dev.paused ? `${dev.name} (Paused)` : dev.name;
+          const suffix = dev.paused
+            ? " (Paused)"
+            : dev.screenSharing === false
+              ? " (Files Ready)"
+              : "";
+          opt.textContent = `${dev.name}${suffix}`;
           if (dev.id === selectedDeviceId) opt.selected = true;
           deviceSelect.appendChild(opt);
         }

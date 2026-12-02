@@ -50,6 +50,7 @@ function getDeviceSummaries() {
     .map((d) => ({
       id: d.id,
       name: d.name,
+      screenSharing: Boolean(d.screenSharing),
       paused: d.paused,
       touch: d.touch,
       cameraMode: d.cameraMode,
@@ -371,7 +372,9 @@ function attachViewerToDevice(ws, device) {
     })
   );
   safeSendText(ws, "AUTH_OK");
-  if (device.paused) {
+  if (!device.screenSharing) {
+    safeSendText(ws, "SCREEN_IDLE");
+  } else if (device.paused) {
     safeSendText(ws, "CAPTURE_PAUSED");
   } else {
     safeSendText(ws, device.touch ? "TOUCH_ON" : "TOUCH_OFF");
@@ -434,6 +437,7 @@ function handlePhoneConnection(ws) {
             rawName,
             name: assignedName,
             socket: ws,
+            screenSharing: msg.screenSharing !== false,
             paused: Boolean(msg.paused),
             touch: Boolean(msg.touch),
             cameraMode: "off",
@@ -495,7 +499,17 @@ function handlePhoneConnection(ws) {
       }
     }
 
-    if (text === "CAPTURE_PAUSED") {
+    if (text === "SCREEN_IDLE") {
+      device.screenSharing = false;
+      device.paused = false;
+      device.cameraMode = "off";
+      device.audioInMode = "off";
+      device.latestFrame = null;
+      device.latestCameraFrame = null;
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
+    } else if (text === "CAPTURE_PAUSED") {
+      device.screenSharing = true;
       device.paused = true;
       device.cameraMode = "off";
       device.audioInMode = "off";
@@ -503,6 +517,7 @@ function handlePhoneConnection(ws) {
       broadcastToDeviceViewersText(device, text);
       broadcastDevicesList();
     } else if (text === "CAPTURE_RESUMED") {
+      device.screenSharing = true;
       device.paused = false;
       broadcastToDeviceViewersText(device, text);
       broadcastDevicesList();

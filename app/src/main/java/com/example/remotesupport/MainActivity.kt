@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webhookStatusText: TextView
     private lateinit var touchSwitch: MaterialSwitch
     private lateinit var filesSwitch: MaterialSwitch
+    private lateinit var alwaysOnFilesSwitch: MaterialSwitch
     private lateinit var audioInSwitch: MaterialSwitch
     private lateinit var audioOutSwitch: MaterialSwitch
     private lateinit var cameraSwitch: MaterialSwitch
@@ -222,13 +223,30 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        alwaysOnFilesSwitch = MaterialSwitch(this).apply {
+            text = "Keep File Access & Relay Alive Always (Auto-Start)"
+            isChecked = NetworkHelper.isAlwaysOnFilesEnabled(this@MainActivity)
+            setPadding(0, 8, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                NetworkHelper.setAlwaysOnFilesEnabled(this@MainActivity, isChecked)
+                if (isChecked) {
+                    ensureBackgroundServiceRunning()
+                } else if (!MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_STOP
+                    })
+                }
+            }
+        }
+
         audioInSwitch = MaterialSwitch(this).apply {
             text = "Allow Phone Sound Input (Mic / Audio -> Browser)"
             isChecked = MirroringService.state.value.remoteAudioInEnabled
             setPadding(0, 8, 0, 8)
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteAudioInEnabled(isChecked)
-                if (MirroringService.state.value.isRunning) {
+                val cur = MirroringService.state.value
+                if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_MEDIA
                     })
@@ -242,7 +260,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 8, 0, 8)
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteAudioOutEnabled(isChecked)
-                if (MirroringService.state.value.isRunning) {
+                val cur = MirroringService.state.value
+                if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_MEDIA
                     })
@@ -256,7 +275,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 8, 0, 8)
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteCameraEnabled(isChecked)
-                if (MirroringService.state.value.isRunning) {
+                val cur = MirroringService.state.value
+                if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_MEDIA
                     })
@@ -270,7 +290,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 8, 0, 24)
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setKeepScreenAwake(isChecked)
-                if (MirroringService.state.value.isRunning) {
+                val cur = MirroringService.state.value
+                if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_LOCKS
                     })
@@ -289,7 +310,8 @@ class MainActivity : AppCompatActivity() {
             text = "Save Device Name"
             setOnClickListener {
                 saveDeviceNameFromInput(showToast = true)
-                if (MirroringService.state.value.isRunning) {
+                val cur = MirroringService.state.value
+                if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_RELAY
                     })
@@ -312,7 +334,8 @@ class MainActivity : AppCompatActivity() {
         val saveRelayBtn = Button(this).apply {
             text = "Save Relay URL"
             setOnClickListener {
-                if (saveRelayFromInput(showToast = true) && MirroringService.state.value.isRunning) {
+                val cur = MirroringService.state.value
+                if (saveRelayFromInput(showToast = true) && (cur.isRunning || cur.isServiceAlive)) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_RELAY
                     })
@@ -357,10 +380,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         stopBtn = Button(this).apply {
-            text = "Stop Mirroring"
+            text = "Stop Screen Share"
             setOnClickListener {
                 startService(Intent(this@MainActivity, MirroringService::class.java).apply {
-                    action = MirroringService.ACTION_STOP
+                    action = MirroringService.ACTION_STOP_MIRRORING
                 })
             }
         }
@@ -381,6 +404,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(cameraBtn)
         root.addView(touchSwitch)
         root.addView(filesSwitch)
+        root.addView(alwaysOnFilesSwitch)
         root.addView(audioInSwitch)
         root.addView(audioOutSwitch)
         root.addView(cameraSwitch)
@@ -411,7 +435,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        if (NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+            ensureBackgroundServiceRunning()
+        }
+
         handleResumeIntent(intent)
+    }
+
+    private fun ensureBackgroundServiceRunning() {
+        try {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, MirroringService::class.java).apply {
+                    action = MirroringService.ACTION_START_BACKGROUND
+                }
+            )
+        } catch (_: Exception) {
+            // Safe fallback if OS defers foreground start
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -509,6 +550,9 @@ class MainActivity : AppCompatActivity() {
         if (filesSwitch.isChecked != state.remoteFilesEnabled) {
             filesSwitch.isChecked = state.remoteFilesEnabled
         }
+        if (alwaysOnFilesSwitch.isChecked != state.alwaysOnFiles) {
+            alwaysOnFilesSwitch.isChecked = state.alwaysOnFiles
+        }
         if (audioInSwitch.isChecked != state.remoteAudioInEnabled) {
             audioInSwitch.isChecked = state.remoteAudioInEnabled
         }
@@ -544,7 +588,7 @@ class MainActivity : AppCompatActivity() {
 
         when {
             state.isRunning && state.isPaused -> {
-                statusText.text = "Status: Paused (Phone locked)"
+                statusText.text = "Status: Screen Paused (Phone locked • Files Alive)"
                 startBtn.text = "Resume Mirroring"
                 startBtn.isEnabled = true
                 stopBtn.isEnabled = true
@@ -556,14 +600,20 @@ class MainActivity : AppCompatActivity() {
                 stopBtn.isEnabled = true
             }
             state.isRunning -> {
-                statusText.text = "Status: Active (${state.viewerCount} local viewer(s))"
-                startBtn.text = "Start Remote Session"
+                statusText.text = "Status: Screen & Files Active (${state.viewerCount} local viewer(s))"
+                startBtn.text = "Start Screen Share"
                 startBtn.isEnabled = false
                 stopBtn.isEnabled = true
             }
+            state.isServiceAlive -> {
+                statusText.text = "Status: File Access & Relay Online (Screen idle)"
+                startBtn.text = "Start Screen Share"
+                startBtn.isEnabled = true
+                stopBtn.isEnabled = false
+            }
             else -> {
                 statusText.text = state.lastError?.let { "Error: $it" } ?: "Status: Idle"
-                startBtn.text = "Start Remote Session"
+                startBtn.text = "Start Screen Share"
                 startBtn.isEnabled = true
                 stopBtn.isEnabled = false
             }
