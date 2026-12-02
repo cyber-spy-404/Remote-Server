@@ -36,6 +36,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accessibilityBtn: Button
     private lateinit var storageStatusText: TextView
     private lateinit var storageBtn: Button
+    private lateinit var installPermissionStatusText: TextView
+    private lateinit var installPermissionBtn: Button
     private lateinit var batteryStatusText: TextView
     private lateinit var batteryBtn: Button
     private lateinit var relayInput: EditText
@@ -125,6 +127,16 @@ class MainActivity : AppCompatActivity() {
         storageBtn = Button(this).apply {
             text = "Grant File Access Permission"
             setOnClickListener { requestStoragePermission() }
+        }
+
+        installPermissionStatusText = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 16, 0, 8)
+        }
+
+        installPermissionBtn = Button(this).apply {
+            text = "Allow Install Unknown Apps (Remote APK)"
+            setOnClickListener { requestInstallPermission() }
         }
 
         batteryStatusText = TextView(this).apply {
@@ -248,6 +260,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(accessibilityBtn)
         root.addView(storageStatusText)
         root.addView(storageBtn)
+        root.addView(installPermissionStatusText)
+        root.addView(installPermissionBtn)
         root.addView(batteryStatusText)
         root.addView(batteryBtn)
         root.addView(touchSwitch)
@@ -333,6 +347,14 @@ class MainActivity : AppCompatActivity() {
             "File Access Permission: Not Granted (required for Read/Write/Delete)"
         }
         storageBtn.isEnabled = !hasStorage
+
+        val canInstallApks = packageManager.canRequestPackageInstalls()
+        installPermissionStatusText.text = if (canInstallApks) {
+            "App Install Permission: Granted"
+        } else {
+            "App Install Permission: Not Granted (needed to install APKs remotely)"
+        }
+        installPermissionBtn.isEnabled = !canInstallApks
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
@@ -539,6 +561,17 @@ class MainActivity : AppCompatActivity() {
             startActivity(intent)
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+    }
+
+    private fun requestInstallPermission() {
+        try {
+            val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
         }
     }
 }

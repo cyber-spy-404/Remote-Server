@@ -983,6 +983,15 @@ class MirroringService : Service() {
             val res = FileManagerHelper.delete(call.request.queryParameters["path"])
             respondFileOp(call, res)
         }
+
+        post("/api/install") {
+            if (!authorizeFileCall(call)) return@post
+            val res = FileManagerHelper.installApk(
+                this@MirroringService.applicationContext,
+                call.request.queryParameters["path"]
+            )
+            respondFileOp(call, res)
+        }
     }
 
     private suspend fun authorizeFileCall(call: ApplicationCall): Boolean {
@@ -1376,7 +1385,11 @@ class MirroringService : Service() {
                             val obj = JSONObject(text)
                             if (obj.optString("type") == "fs_req") {
                                 serviceScope.launch {
-                                    val reply = FileManagerHelper.handleRelayRpc(obj, _state.value.remoteFilesEnabled)
+                                    val reply = FileManagerHelper.handleRelayRpc(
+                                        obj,
+                                        _state.value.remoteFilesEnabled,
+                                        applicationContext
+                                    )
                                     webSocket.send(reply)
                                 }
                                 return

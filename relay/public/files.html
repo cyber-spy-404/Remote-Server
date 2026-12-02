@@ -200,8 +200,10 @@
       <div class="btn-group">
         <button id="mkdir-btn" type="button" class="secondary">New Folder</button>
         <button id="newfile-btn" type="button" class="secondary">New File</button>
-        <button id="upload-btn" type="button">Upload File</button>
+        <button id="upload-btn" type="button" class="secondary">Upload File</button>
+        <button id="install-apk-btn" type="button">Install APK</button>
         <input id="upload-input" type="file" multiple hidden />
+        <input id="install-apk-input" type="file" accept=".apk,application/vnd.android.package-archive" hidden />
       </div>
       <span id="status-msg" class="status" aria-live="polite">Ready</span>
     </div>
@@ -244,6 +246,8 @@
     const newfileBtn = document.getElementById("newfile-btn");
     const uploadBtn = document.getElementById("upload-btn");
     const uploadInput = document.getElementById("upload-input");
+    const installApkBtn = document.getElementById("install-apk-btn");
+    const installApkInput = document.getElementById("install-apk-input");
 
     const editorBackdrop = document.getElementById("editor-backdrop");
     const editorTitle = document.getElementById("editor-title");
@@ -359,14 +363,20 @@
 
       for (const entry of entries) {
         const tr = document.createElement("tr");
+        const isApk = !entry.isDir && entry.name.toLowerCase().endsWith(".apk");
 
         const tdName = document.createElement("td");
         const nameBtn = document.createElement("button");
         nameBtn.type = "button";
         nameBtn.className = "name-btn";
-        nameBtn.textContent = entry.isDir ? `📁 ${entry.name}` : `📄 ${entry.name}`;
+        nameBtn.textContent = entry.isDir
+          ? `📁 ${entry.name}`
+          : isApk
+            ? `📦 ${entry.name}`
+            : `📄 ${entry.name}`;
         nameBtn.onclick = () => {
           if (entry.isDir) loadDir(entry.path);
+          else if (isApk) installApk(entry.path);
           else openEditor(entry.path);
         };
         tdName.appendChild(nameBtn);
@@ -384,12 +394,20 @@
         group.className = "row-actions";
 
         if (!entry.isDir) {
-          const editBtn = document.createElement("button");
-          editBtn.type = "button";
-          editBtn.className = "secondary";
-          editBtn.textContent = "Edit";
-          editBtn.onclick = () => openEditor(entry.path);
-          group.appendChild(editBtn);
+          if (isApk) {
+            const installBtn = document.createElement("button");
+            installBtn.type = "button";
+            installBtn.textContent = "Install";
+            installBtn.onclick = () => installApk(entry.path, installBtn);
+            group.appendChild(installBtn);
+          } else {
+            const editBtn = document.createElement("button");
+            editBtn.type = "button";
+            editBtn.className = "secondary";
+            editBtn.textContent = "Edit";
+            editBtn.onclick = () => openEditor(entry.path);
+            group.appendChild(editBtn);
+          }
 
           const dlBtn = document.createElement("button");
           dlBtn.type = "button";
@@ -534,6 +552,33 @@
       openEditor(joinPath(currentPath, "note.txt"), true);
     };
 
+    async function installApk(filePath, buttonEl = null) {
+      const prevLabel = buttonEl ? buttonEl.textContent : "";
+      if (buttonEl) {
+        buttonEl.disabled = true;
+        buttonEl.textContent = "Launching...";
+      }
+      statusMsg.textContent = `Opening installer for ${filePath}...`;
+      try {
+        const res = await apiFetch(`/api/install?path=${encodeURIComponent(filePath)}`, {
+          method: "POST"
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          statusMsg.textContent = data.error || `Install failed (${res.status})`;
+          return;
+        }
+        statusMsg.textContent = data.message || `Installer launched for ${data.fileName || filePath}`;
+      } catch (err) {
+        statusMsg.textContent = `Install failed: ${err.message}`;
+      } finally {
+        if (buttonEl) {
+          buttonEl.disabled = false;
+          buttonEl.textContent = prevLabel;
+        }
+      }
+    }
+
     uploadBtn.onclick = () => uploadInput.click();
     uploadInput.onchange = async () => {
       const files = Array.from(uploadInput.files || []);
@@ -554,6 +599,40 @@
       uploadInput.value = "";
       statusMsg.textContent = `Uploaded ${files.length} file(s)`;
       loadDir(currentPath);
+    };
+
+    installApkBtn.onclick = () => installApkInput.click();
+    installApkInput.onchange = async () => {
+      const file = installApkInput.files && installApkInput.files[0];
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith(".apk")) {
+        statusMsg.textContent = "Please choose a valid .apk file.";
+        installApkInput.value = "";
+        return;
+      }
+      const target = joinPath(currentPath || "Download", file.name);
+      installApkBtn.disabled = true;
+      installApkBtn.textContent = "Uploading APK...";
+      statusMsg.textContent = `Uploading ${file.name}...`;
+      try {
+        const res = await apiFetch(`/api/write?path=${encodeURIComponent(target)}`, {
+          method: "POST",
+          body: file
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          statusMsg.textContent = data.error || `APK upload failed (${res.status})`;
+          return;
+        }
+        await installApk(target);
+        loadDir(currentPath);
+      } catch (err) {
+        statusMsg.textContent = `APK upload failed: ${err.message}`;
+      } finally {
+        installApkBtn.disabled = false;
+        installApkBtn.textContent = "Install APK";
+        installApkInput.value = "";
+      }
     };
 
     editorCancel.onclick = () => {

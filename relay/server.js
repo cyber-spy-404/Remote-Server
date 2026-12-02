@@ -15,7 +15,7 @@ const FILES_HTML_PATH = fs.existsSync(path.join(PUBLIC_DIR, "files.html"))
   ? path.join(PUBLIC_DIR, "files.html")
   : path.join(ASSETS_DIR, "files.html");
 const MAX_VIEWER_BUFFER_BYTES = 2 * 1024 * 1024;
-const MAX_BODY_BYTES = 15 * 1024 * 1024;
+const MAX_BODY_BYTES = 25 * 1024 * 1024;
 
 let phoneSocket = null;
 let phonePaused = false;
@@ -56,7 +56,7 @@ function readRawBody(req, limitBytes = MAX_BODY_BYTES) {
     req.on("data", (chunk) => {
       total += chunk.length;
       if (total > limitBytes) {
-        reject(new Error("Payload exceeds 15 MB limit"));
+        reject(new Error("Payload exceeds 25 MB limit; use direct LAN port 8081 for larger APKs"));
         req.destroy();
         return;
       }
@@ -74,10 +74,11 @@ function callPhoneFs(payload) {
       return;
     }
     const id = crypto.randomUUID();
+    const timeoutMs = payload.op === "write" ? 60000 : 20000;
     const timer = setTimeout(() => {
       pendingFsCalls.delete(id);
       reject(new Error("Phone file request timed out"));
-    }, 20000);
+    }, timeoutMs);
     pendingFsCalls.set(id, { resolve, reject, timer });
     safeSendText(phoneSocket, JSON.stringify({ type: "fs_req", id, ...payload }));
   });
@@ -130,6 +131,8 @@ async function handleFileApi(req, res, parsedUrl) {
       rpcPayload = { op: "rename", from: parsedBody.from || "", to: parsedBody.to || "" };
     } else if (req.method === "DELETE" && urlPath === "/api/delete") {
       rpcPayload = { op: "delete", path: parsedUrl.searchParams.get("path") || "" };
+    } else if (req.method === "POST" && urlPath === "/api/install") {
+      rpcPayload = { op: "install", path: parsedUrl.searchParams.get("path") || "" };
     } else {
       sendJson(res, 404, { ok: false, error: "Unknown endpoint" });
       return;
@@ -205,7 +208,7 @@ const server = http.createServer((req, res) => {
   res.end("Not Found");
 });
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 40 * 1024 * 1024 });
 
 server.on("upgrade", (request, socket, head) => {
   const urlPath = (request.url || "/").split("?")[0];

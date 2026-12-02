@@ -1,12 +1,18 @@
 package com.example.remotesupport
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Environment
 import android.util.Base64
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -22,6 +28,8 @@ data class FileOpResult(
 object FileManagerHelper {
 
     private const val MAX_RELAY_READ_BYTES = 10 * 1024 * 1024 // 10 MB
+    private const val INSTALL_CHANNEL_ID = "remote_support_install_channel"
+    private const val INSTALL_NOTIFICATION_ID = 2001
 
     fun hasStoragePermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -236,7 +244,100 @@ object FileManagerHelper {
         }
     }
 
-    fun handleRelayRpc(req: JSONObject, filesEnabled: Boolean): String {
+    fun installApk(context: Context, rawPath: String?): FileOpResult {
+        return try {
+            val root = storageRoot()
+            val target = resolveSafePath(rawPath)
+            if (!target.exists() || !target.isFile) {
+                return FileOpResult(404, errorJson("APK file not found"))
+            }
+            if (!target.name.lowercase().endsWith(".apk")) {
+                return FileOpResult(400, errorJson("Only .apk files can be installed"))
+            }
+            if (!target.canRead()) {
+                return FileOpResult(403, errorJson("APK file is not readable"))
+            }
+            if (!context.packageManager.canRequestPackageInstalls()) {
+                return FileOpResult(
+                    403,
+                    errorJson("Enable 'Allow from this source' (App Install Permission) on the phone first")
+                )
+            }
+
+            val apkUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                target
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+
+            val launchedViaAccessibility = UiAutomationService.launchActivityFromAccessibility(installIntent)
+            if (!launchedViaAccessibility) {
+                try {
+                    context.startActivity(installIntent)
+                } catch (_: Exception) {
+                    // Android 10+ may block background starts without Accessibility; notification fallback covers it
+                }
+                postInstallNotification(context, target.name, installIntent)
+            }
+
+            val body = JSONObject()
+                .put("ok", true)
+                .put("path", relativeOf(target, root))
+                .put("fileName", target.name)
+                .put("mode", if (launchedViaAccessibility) "activity" else "notification")
+                .put(
+                    "message",
+                    if (launchedViaAccessibility) {
+                        "Installer opened on phone screen for ${target.name}"
+                    } else {
+                        "Install prompt posted on phone for ${target.name} (tap Screen viewer or notification to confirm)"
+                    }
+                )
+                .toString()
+            FileOpResult(200, jsonBody = body)
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Failed to open APK installer"))
+        }
+    }
+
+    private fun postInstallNotification(context: Context, fileName: String, installIntent: Intent) {
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val channel = NotificationChannel(
+            INSTALL_CHANNEL_ID,
+            "Remote APK Install Prompts",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Notifications to confirm remote APK installation"
+        }
+        manager.createNotificationChannel(channel)
+
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            INSTALL_NOTIFICATION_ID,
+            installIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification = NotificationCompat.Builder(context, INSTALL_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_remote)
+            .setContentTitle("Install APK: $fileName")
+            .setContentText("Tap to open Android App Installer")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        manager.notify(INSTALL_NOTIFICATION_ID, notification)
+    }
+
+    fun handleRelayRpc(req: JSONObject, filesEnabled: Boolean, context: Context): String {
         val id = req.optString("id", "")
         if (!filesEnabled) {
             return JSONObject()
@@ -263,6 +364,7 @@ object FileManagerHelper {
             "mkdir" -> mkdir(req.optString("path", ""))
             "rename" -> rename(req.optString("from", ""), req.optString("to", ""))
             "delete" -> delete(req.optString("path", ""))
+            "install" -> installApk(context, req.optString("path", ""))
             else -> FileOpResult(400, errorJson("Unknown file operation"))
         }
 
