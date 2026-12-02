@@ -77,7 +77,32 @@
       font-size: 0.875rem;
       font-variant-numeric: tabular-nums;
     }
-    #status-text { color: var(--text); min-width: 180px; }
+    #status-text { color: var(--text); min-width: 160px; }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-logo {
+      width: 32px;
+      height: 32px;
+      flex-shrink: 0;
+      border-radius: 8px;
+    }
+    .brand-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 0.92rem;
+      line-height: 1.1;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
     .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     #device-select {
       display: none;
@@ -132,7 +157,23 @@
 <body>
   <div id="viewer">
     <div class="toolbar">
-      <span id="status-text" aria-live="polite">Connecting...</span>
+      <div class="brand">
+        <svg class="brand-logo" viewBox="0 0 64 64" aria-hidden="true">
+          <rect width="64" height="64" rx="14" fill="#0f172a"/>
+          <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="rgba(56,189,248,0.28)" stroke-width="1.5"/>
+          <rect x="15" y="12" width="21" height="40" rx="5" fill="#f8fafc"/>
+          <rect x="17.5" y="16" width="16" height="30" rx="2" fill="#1e293b"/>
+          <rect x="19" y="20" width="13" height="11" rx="2" fill="#2563eb"/>
+          <rect x="19" y="34" width="9" height="4" rx="1.5" fill="#38bdf8"/>
+          <circle cx="38" cy="24" r="4" fill="#38bdf8"/>
+          <circle cx="38" cy="24" r="2" fill="#ffffff"/>
+          <path d="M44 19q5 5 0 10M48 15q8 9 0 18" fill="none" stroke="#38bdf8" stroke-width="2.8" stroke-linecap="round"/>
+        </svg>
+        <div class="brand-copy">
+          <span class="brand-title">Remote Support</span>
+          <span id="status-text" aria-live="polite">Connecting...</span>
+        </div>
+      </div>
       <div class="controls">
         <select id="device-select" aria-label="Select connected device"></select>
         <select id="camera-select" aria-label="Phone camera">
@@ -186,6 +227,10 @@
 
     const params = new URLSearchParams(location.search);
     let selectedDeviceId = (params.get("device") || "").trim();
+    let pendingAutoCamera = (params.get("camera") || "").trim().toLowerCase();
+    if (!["back", "front"].includes(pendingAutoCamera)) {
+      pendingAutoCamera = "";
+    }
 
     let ws = null;
     let screenRendering = false;
@@ -336,6 +381,7 @@
       screenRendering = true;
       try {
         const bitmap = await createImageBitmap(blob);
+        canvas.style.display = "block";
         if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
           canvas.width = bitmap.width;
           canvas.height = bitmap.height;
@@ -352,6 +398,9 @@
       cameraRendering = true;
       try {
         const bitmap = await createImageBitmap(blob);
+        if (cameraPanel.style.display !== "flex") {
+          cameraPanel.style.display = "flex";
+        }
         const swap = rotStep === 1 || rotStep === 3;
         const w = swap ? bitmap.height : bitmap.width;
         const h = swap ? bitmap.width : bitmap.height;
@@ -503,9 +552,18 @@
 
           if (text === "AUTH_OK") {
             statusText.textContent = "Connected";
+            if (pendingAutoCamera && (location.port === "8080" || selectedDeviceId)) {
+              const modeToStart = pendingAutoCamera;
+              pendingAutoCamera = "";
+              cameraSelect.value = modeToStart;
+              cameraLabel.textContent = modeToStart === "front" ? "Front Camera (Starting...)" : "Back Camera (Starting...)";
+              cameraPanel.style.display = "flex";
+              sendControl({ type: "camera", mode: modeToStart });
+            }
           } else if (text === "SCREEN_IDLE") {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
-            statusText.textContent = "Files & Relay Online — Screen sharing idle on phone";
+            canvas.style.display = "none";
+            statusText.textContent = "Files, Camera & Relay Online — Screen sharing idle on phone";
           } else if (text === "SELECT_DEVICE") {
             statusText.textContent = "Multiple phones connected — pick a device above";
           } else if (text === "CAPTURE_PAUSED") {
@@ -586,7 +644,12 @@
 
     cameraSelect.addEventListener("change", () => {
       const mode = cameraSelect.value;
-      if (mode === "off") cameraPanel.style.display = "none";
+      if (mode === "off") {
+        cameraPanel.style.display = "none";
+      } else {
+        cameraLabel.textContent = mode === "front" ? "Front Camera (Starting...)" : "Back Camera (Starting...)";
+        cameraPanel.style.display = "flex";
+      }
       sendControl({ type: "camera", mode });
     });
 

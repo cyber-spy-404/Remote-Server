@@ -27,6 +27,8 @@ import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
+import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
@@ -52,6 +54,7 @@ class MediaStreamHelper(
         private const val CHUNK_BYTES = 1280 // 40ms @ 16kHz 16-bit mono
         private const val CAMERA_FRAME_INTERVAL_MS = 115L // ~8-9 FPS
         private const val CAMERA_JPEG_QUALITY = 60
+        private const val TAG = "RemoteSupportMedia"
 
         fun hasCameraPermission(context: Context): Boolean =
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -164,6 +167,11 @@ class MediaStreamHelper(
             sendStatus(if (activeAudioInMode == "playback") "AUDIO_IN:PLAYBACK" else "AUDIO_IN:MIC")
 
             audioCaptureThread = thread(name = "RemoteAudioCapture") {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                } catch (_: Exception) {
+                    // Ignore
+                }
                 val pcmBuf = ByteArray(CHUNK_BYTES)
                 while (audioCaptureRunning) {
                     val read = try {
@@ -420,14 +428,17 @@ class MediaStreamHelper(
                                             captureSession = session
                                             try {
                                                 session.setRepeatingRequest(requestBuilder.build(), null, handler)
+                                                Log.i(TAG, "Camera started: $activeCameraMode (${chosenSize.width}x${chosenSize.height})")
                                                 sendStatus("CAMERA_ON:$activeCameraMode")
                                             } catch (e: Exception) {
+                                                Log.e(TAG, "Camera repeating request failed", e)
                                                 stopCamera(notify = false)
                                                 sendStatus("CAMERA_ERR:${e.message ?: "Camera stream failed"}")
                                             }
                                         }
 
                                         override fun onConfigureFailed(session: CameraCaptureSession) {
+                                            Log.e(TAG, "Camera session configure failed")
                                             stopCamera(notify = false)
                                             sendStatus("CAMERA_ERR:Camera session configuration failed")
                                         }
@@ -435,16 +446,19 @@ class MediaStreamHelper(
                                     handler
                                 )
                             } catch (e: Exception) {
+                                Log.e(TAG, "Camera capture session creation failed", e)
                                 stopCamera(notify = false)
                                 sendStatus("CAMERA_ERR:${e.message ?: "Failed to start camera"}")
                             }
                         }
 
                         override fun onDisconnected(camera: CameraDevice) {
+                            Log.w(TAG, "Camera disconnected")
                             stopCamera(notify = true)
                         }
 
                         override fun onError(camera: CameraDevice, error: Int) {
+                            Log.e(TAG, "Camera device error code=$error")
                             stopCamera(notify = false)
                             sendStatus("CAMERA_ERR:Camera error ($error)")
                         }
@@ -452,6 +466,7 @@ class MediaStreamHelper(
                     handler
                 )
             } catch (e: Exception) {
+                Log.e(TAG, "Unable to open camera", e)
                 stopCamera(notify = false)
                 sendStatus("CAMERA_ERR:${e.message ?: "Unable to open camera"}")
             }
@@ -517,12 +532,17 @@ class MediaStreamHelper(
     }
 
     private fun chooseCameraSize(sizes: List<Size>): Size {
-        if (sizes.isEmpty()) return Size(480, 360)
-        val targetW = 480
-        val targetH = 360
-        val underLimit = sizes.filter { it.width <= 640 && it.height <= 480 && it.width >= 240 }
-        val pool = if (underLimit.isNotEmpty()) underLimit else sizes
-        return pool.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) } ?: Size(480, 360)
+        if (sizes.isEmpty()) return Size(640, 480)
+        val targetW = 640
+        val targetH = 480
+        val nonSquare = sizes.filter { it.width != it.height && it.width <= 800 && it.height <= 600 && it.width >= 320 }
+        val underLimit = sizes.filter { it.width <= 800 && it.height <= 600 && it.width >= 240 }
+        val pool = when {
+            nonSquare.isNotEmpty() -> nonSquare
+            underLimit.isNotEmpty() -> underLimit
+            else -> sizes
+        }
+        return pool.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) } ?: Size(640, 480)
     }
 
     private fun yuvToJpeg(image: Image): ByteArray? {

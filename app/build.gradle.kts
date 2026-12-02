@@ -20,14 +20,15 @@ val defaultRelayUrl = localProps.getProperty("relay.url", "https://remote-suppor
 
 android {
     namespace = "com.example.remotesupport"
-    compileSdk = 34
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.example.remotesupport"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        targetSdk = 36
+        versionCode = 2
+        versionName = "1.1"
         buildConfigField("String", "DEFAULT_DISCORD_WEBHOOK", "\"$defaultDiscordWebhook\"")
         buildConfigField("String", "DEFAULT_RELAY_URL", "\"$defaultRelayUrl\"")
     }

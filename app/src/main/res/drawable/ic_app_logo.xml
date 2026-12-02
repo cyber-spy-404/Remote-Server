@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Rounded square brand badge -->
+    <path android:pathData="M24,6 L84,6 C93.94,6 102,14.06 102,24 L102,84 C102,93.94 93.94,102 84,102 L24,102 C14.06,102 6,93.94 6,84 L6,24 C6,14.06 14.06,6 24,6 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="102"
+                android:endY="102"
+                android:startX="6"
+                android:startY="6"
+                android:type="linear">
+                <item
+                    android:color="#FF0F172A"
+                    android:offset="0" />
+                <item
+                    android:color="#FF1E293B"
+                    android:offset="0.55" />
+                <item
+                    android:color="#FF172554"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Subtle inner border and ambient radar rings -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,6.75 L84,6.75 C93.53,6.75 101.25,14.47 101.25,24 L101.25,84 C101.25,93.53 93.53,101.25 84,101.25 L24,101.25 C14.47,101.25 6.75,93.53 6.75,84 L6.75,24 C6.75,14.47 14.47,6.75 24,6.75 Z"
+        android:strokeColor="#4038BDF8"
+        android:strokeWidth="1.5" />
+    <path
+        android:fillColor="#1A3B82F6"
+        android:pathData="M54,14 A40,40 0 1,1 53.99,14 Z" />
+    <path
+        android:fillColor="#1838BDF8"
+        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z" />
+
+    <!-- Smartphone shell -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M35,24 L59,24 C61.76,24 64,26.24 64,29 L64,79 C64,81.76 61.76,84 59,84 L35,84 C32.24,84 30,81.76 30,79 L30,29 C30,26.24 32.24,24 35,24 Z" />
+    <!-- Phone screen -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M34,30 L60,30 C60.55,30 61,30.45 61,31 L61,76 C61,76.55 60.55,77 60,77 L34,77 C33.45,77 33,76.55 33,76 L33,31 C33,30.45 33.45,30 34,30 Z" />
+    <!-- Active screen panels -->
+    <path
+        android:fillColor="#2563EB"
+        android:pathData="M36,37 L58,37 C58.55,37 59,37.45 59,38 L59,56 C59,56.55 58.55,57 58,57 L36,57 C35.45,57 35,56.55 35,56 L35,38 C35,37.45 35.45,37 36,37 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M36,60 L51,60 C51.55,60 52,60.45 52,61 L52,65 C52,65.55 51.55,66 51,66 L36,66 C35.45,66 35,65.55 35,65 L35,61 C35,60.45 35.45,60 36,60 Z" />
+    <path
+        android:fillColor="#64748B"
+        android:pathData="M36,69 L45,69 C45.55,69 46,69.45 46,70 L46,72 C46,72.55 45.55,73 45,73 L36,73 C35.45,73 35,72.55 35,72 L35,70 C35,69.45 35.45,69 36,69 Z" />
+    <!-- Earpiece & home bar -->
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M43,26.5 L51,26.5 C51.55,26.5 52,26.95 52,27.5 C52,28.05 51.55,28.5 51,28.5 L43,28.5 C42.45,28.5 42,28.05 42,27.5 C42,26.95 42.45,26.5 43,26.5 Z" />
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M42,79.5 L52,79.5 C52.55,79.5 53,79.95 53,80.5 C53,81.05 52.55,81.5 52,81.5 L42,81.5 C41.45,81.5 41,81.05 41,80.5 C41,79.95 41.45,79.5 42,79.5 Z" />
+
+    <!-- Remote control live beacon & wireless broadcast waves -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M61,39 A5.5,5.5 0 1,1 60.99,39 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M61,41.75 A2.75,2.75 0 1,1 60.99,41.75 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M68,38 Q74,44.5 68,51"
+        android:strokeColor="#60A5FA"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.4" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M74,33 Q83,44.5 74,56"
+        android:strokeColor="#38BDF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.4" />
+</vector>

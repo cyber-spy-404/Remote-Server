@@ -4,6 +4,10 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -12,26 +16,47 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
+    private data class PermissionItem(
+        val id: String,
+        val label: String,
+        val granted: Boolean,
+        val isRuntime: Boolean
+    )
+
     private lateinit var ipText: TextView
     private lateinit var statusText: TextView
+    private lateinit var permissionsBadgeText: TextView
+    private lateinit var permissionsListText: TextView
+    private lateinit var restrictedHintText: TextView
+    private lateinit var checkPermissionsBtn: Button
+    private lateinit var appInfoBtn: Button
     private lateinit var accessibilityStatusText: TextView
     private lateinit var accessibilityBtn: Button
     private lateinit var storageStatusText: TextView
@@ -59,6 +84,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var startBtn: Button
     private lateinit var stopBtn: Button
 
+    private var awaitingSettingsReturn: Boolean = false
+    private var activePermissionDialog: AlertDialog? = null
+
+    private val launchRuntimePermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val micGranted = results[Manifest.permission.RECORD_AUDIO] == true
+        val camGranted = results[Manifest.permission.CAMERA] == true
+        if ((micGranted || camGranted) && NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+            ensureBackgroundServiceRunning()
+        }
+        renderState(MirroringService.state.value)
+        showLaunchPermissionsDialogIfNeeded()
+    }
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -67,7 +107,14 @@ class MainActivity : AppCompatActivity() {
             if (granted) "Microphone access granted" else "Microphone permission denied",
             Toast.LENGTH_SHORT
         ).show()
+        if (granted && NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+            ensureBackgroundServiceRunning()
+        }
         renderState(MirroringService.state.value)
+        if (awaitingSettingsReturn) {
+            awaitingSettingsReturn = false
+            showLaunchPermissionsDialogIfNeeded()
+        }
     }
 
     private val cameraPermissionLauncher = registerForActivityResult(
@@ -78,7 +125,14 @@ class MainActivity : AppCompatActivity() {
             if (granted) "Camera access granted" else "Camera permission denied",
             Toast.LENGTH_SHORT
         ).show()
+        if (granted && NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+            ensureBackgroundServiceRunning()
+        }
         renderState(MirroringService.state.value)
+        if (awaitingSettingsReturn) {
+            awaitingSettingsReturn = false
+            showLaunchPermissionsDialogIfNeeded()
+        }
     }
 
     private val storagePermissionLauncher = registerForActivityResult(
@@ -90,6 +144,10 @@ class MainActivity : AppCompatActivity() {
             Toast.LENGTH_SHORT
         ).show()
         renderState(MirroringService.state.value)
+        if (awaitingSettingsReturn) {
+            awaitingSettingsReturn = false
+            showLaunchPermissionsDialogIfNeeded()
+        }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -102,7 +160,13 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
-        requestMediaProjection()
+        if (awaitingSettingsReturn) {
+            awaitingSettingsReturn = false
+            renderState(MirroringService.state.value)
+            showLaunchPermissionsDialogIfNeeded()
+        } else {
+            requestMediaProjection()
+        }
     }
 
     private val mediaProjectionLauncher = registerForActivityResult(
@@ -121,38 +185,60 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        val scroll = ScrollView(this)
+        val baseHorizontal = dp(16)
+        val baseVertical = dp(16)
+
+        val scroll = ScrollView(this).apply {
+            clipToPadding = false
+            setPadding(baseHorizontal, baseVertical, baseHorizontal, baseVertical)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(scroll) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+                    or WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(
+                baseHorizontal + insets.left,
+                baseVertical + insets.top,
+                baseHorizontal + insets.right,
+                baseVertical + insets.bottom
+            )
+            windowInsets
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(48, 64, 48, 48)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
+        val heroCard = buildHeroHeaderCard()
+        val permissionsCard = buildPermissionsCard()
+
         ipText = TextView(this).apply {
-            textSize = 15f
-            setPadding(0, 0, 0, 16)
-        }
-        statusText = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 0, 0, 24)
+            setPadding(0, dp(12), 0, dp(16))
         }
         accessibilityStatusText = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 0, 0, 12)
+            setPadding(0, 0, 0, dp(8))
         }
 
         accessibilityBtn = Button(this).apply {
             text = "Open Accessibility Settings (Touch & Auto-Resume)"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
+            setOnClickListener { openAccessibilitySettings() }
         }
 
         storageStatusText = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 16, 0, 8)
+            setPadding(0, dp(12), 0, dp(6))
         }
 
         storageBtn = Button(this).apply {
@@ -162,7 +248,7 @@ class MainActivity : AppCompatActivity() {
 
         installPermissionStatusText = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 16, 0, 8)
+            setPadding(0, dp(12), 0, dp(6))
         }
 
         installPermissionBtn = Button(this).apply {
@@ -172,7 +258,7 @@ class MainActivity : AppCompatActivity() {
 
         batteryStatusText = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 16, 0, 8)
+            setPadding(0, dp(12), 0, dp(6))
         }
 
         batteryBtn = Button(this).apply {
@@ -182,7 +268,7 @@ class MainActivity : AppCompatActivity() {
 
         micStatusText = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 16, 0, 8)
+            setPadding(0, dp(12), 0, dp(6))
         }
 
         micBtn = Button(this).apply {
@@ -192,7 +278,7 @@ class MainActivity : AppCompatActivity() {
 
         cameraStatusText = TextView(this).apply {
             textSize = 14f
-            setPadding(0, 16, 0, 8)
+            setPadding(0, dp(12), 0, dp(6))
         }
 
         cameraBtn = Button(this).apply {
@@ -203,7 +289,7 @@ class MainActivity : AppCompatActivity() {
         touchSwitch = MaterialSwitch(this).apply {
             text = "Allow Remote Touch Control"
             isChecked = MirroringService.state.value.remoteTouchEnabled
-            setPadding(0, 16, 0, 8)
+            setPadding(0, dp(12), 0, dp(6))
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteTouchEnabled(isChecked)
                 if (MirroringService.state.value.isRunning) {
@@ -217,16 +303,16 @@ class MainActivity : AppCompatActivity() {
         filesSwitch = MaterialSwitch(this).apply {
             text = "Allow Remote File Access (Port 8081 / Relay)"
             isChecked = MirroringService.state.value.remoteFilesEnabled
-            setPadding(0, 8, 0, 8)
+            setPadding(0, dp(6), 0, dp(6))
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteFilesEnabled(isChecked)
             }
         }
 
         alwaysOnFilesSwitch = MaterialSwitch(this).apply {
-            text = "Keep File Access & Relay Alive Always (Auto-Start)"
+            text = "Keep Files, Camera & Mic Alive Always (Auto-Start)"
             isChecked = NetworkHelper.isAlwaysOnFilesEnabled(this@MainActivity)
-            setPadding(0, 8, 0, 8)
+            setPadding(0, dp(6), 0, dp(6))
             setOnCheckedChangeListener { _, isChecked ->
                 NetworkHelper.setAlwaysOnFilesEnabled(this@MainActivity, isChecked)
                 if (isChecked) {
@@ -242,13 +328,14 @@ class MainActivity : AppCompatActivity() {
         audioInSwitch = MaterialSwitch(this).apply {
             text = "Allow Phone Sound Input (Mic / Audio -> Browser)"
             isChecked = MirroringService.state.value.remoteAudioInEnabled
-            setPadding(0, 8, 0, 8)
+            setPadding(0, dp(6), 0, dp(6))
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteAudioInEnabled(isChecked)
                 val cur = MirroringService.state.value
                 if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_MEDIA
+                        putExtra(MirroringService.EXTRA_FROM_UI, true)
                     })
                 }
             }
@@ -257,13 +344,14 @@ class MainActivity : AppCompatActivity() {
         audioOutSwitch = MaterialSwitch(this).apply {
             text = "Allow Phone Speaker Output (Browser Mic -> Phone)"
             isChecked = MirroringService.state.value.remoteAudioOutEnabled
-            setPadding(0, 8, 0, 8)
+            setPadding(0, dp(6), 0, dp(6))
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteAudioOutEnabled(isChecked)
                 val cur = MirroringService.state.value
                 if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_MEDIA
+                        putExtra(MirroringService.EXTRA_FROM_UI, true)
                     })
                 }
             }
@@ -272,13 +360,14 @@ class MainActivity : AppCompatActivity() {
         cameraSwitch = MaterialSwitch(this).apply {
             text = "Allow Remote Camera Access (Front / Back)"
             isChecked = MirroringService.state.value.remoteCameraEnabled
-            setPadding(0, 8, 0, 8)
+            setPadding(0, dp(6), 0, dp(6))
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setRemoteCameraEnabled(isChecked)
                 val cur = MirroringService.state.value
                 if (cur.isRunning || cur.isServiceAlive) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_MEDIA
+                        putExtra(MirroringService.EXTRA_FROM_UI, true)
                     })
                 }
             }
@@ -287,7 +376,7 @@ class MainActivity : AppCompatActivity() {
         keepAwakeSwitch = MaterialSwitch(this).apply {
             text = "Prevent Auto-Lock (Keep Screen Awake)"
             isChecked = MirroringService.state.value.keepScreenAwake
-            setPadding(0, 8, 0, 24)
+            setPadding(0, dp(6), 0, dp(16))
             setOnCheckedChangeListener { _, isChecked ->
                 MirroringService.setKeepScreenAwake(isChecked)
                 val cur = MirroringService.state.value
@@ -328,7 +417,7 @@ class MainActivity : AppCompatActivity() {
 
         relayStatusText = TextView(this).apply {
             textSize = 13f
-            setPadding(0, 8, 0, 8)
+            setPadding(0, dp(6), 0, dp(6))
         }
 
         val saveRelayBtn = Button(this).apply {
@@ -352,17 +441,23 @@ class MainActivity : AppCompatActivity() {
 
         webhookStatusText = TextView(this).apply {
             textSize = 13f
-            setPadding(0, 8, 0, 12)
+            setPadding(0, dp(6), 0, dp(8))
         }
 
         val webhookRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(0, 4, 0, 24)
+            setPadding(0, dp(4), 0, dp(16))
         }
 
         val saveWebhookBtn = Button(this).apply {
             text = "Save Webhook"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(8)
+            }
             setOnClickListener { saveWebhookFromInput(showToast = true) }
         }
 
@@ -375,7 +470,7 @@ class MainActivity : AppCompatActivity() {
         webhookRow.addView(testWebhookBtn)
 
         startBtn = Button(this).apply {
-            text = "Start Remote Session"
+            text = "Start Screen Share"
             setOnClickListener { onStartClicked() }
         }
 
@@ -388,8 +483,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        root.addView(heroCard)
+        root.addView(permissionsCard)
         root.addView(ipText)
-        root.addView(statusText)
         root.addView(accessibilityStatusText)
         root.addView(accessibilityBtn)
         root.addView(storageStatusText)
@@ -440,6 +536,378 @@ class MainActivity : AppCompatActivity() {
         }
 
         handleResumeIntent(intent)
+
+        if (savedInstanceState == null) {
+            runLaunchPermissionsCheck()
+        }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun buildCardBackground(strokeColor: Int = Color.argb(38, 128, 152, 185)): GradientDrawable {
+        val surfaceColor = MaterialColors.getColor(
+            this,
+            com.google.android.material.R.attr.colorSurfaceVariant,
+            Color.argb(24, 59, 130, 246)
+        )
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setColor(surfaceColor)
+            setStroke(dp(1), strokeColor)
+        }
+    }
+
+    private fun buildHeroHeaderCard(): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = buildCardBackground()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(12)
+            }
+        }
+
+        val logoView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_app_logo)
+            contentDescription = "Remote Support Logo"
+            adjustViewBounds = true
+            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply {
+                marginEnd = dp(14)
+            }
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+
+        val titleView = TextView(this).apply {
+            text = "Remote Support"
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+        }
+
+        val subtitleView = TextView(this).apply {
+            text = "Screen, Camera, Two-Way Audio & Files • Android 8–16+"
+            textSize = 12.5f
+            alpha = 0.78f
+            setPadding(0, dp(2), 0, dp(4))
+        }
+
+        statusText = TextView(this).apply {
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            text = "Status: Checking..."
+        }
+
+        textCol.addView(titleView)
+        textCol.addView(subtitleView)
+        textCol.addView(statusText)
+        card.addView(logoView)
+        card.addView(textCol)
+        return card
+    }
+
+    private fun buildPermissionsCard(): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = buildCardBackground()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+
+        permissionsBadgeText = TextView(this).apply {
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        }
+
+        permissionsListText = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, 0, 0, dp(10))
+        }
+
+        checkPermissionsBtn = Button(this).apply {
+            text = "Request Missing Permissions"
+            setOnClickListener { runLaunchPermissionsCheck() }
+        }
+
+        appInfoBtn = Button(this).apply {
+            text = "Open App Info (Permissions & Allow Restricted)"
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
+            }
+            setOnClickListener { openAppDetailsSettings() }
+        }
+
+        restrictedHintText = TextView(this).apply {
+            textSize = 12f
+            alpha = 0.8f
+            setPadding(0, dp(8), 0, 0)
+            text = "Android 13–16+ sideloaded APKs: if Accessibility or settings appear locked/greyed out ('Restricted setting'), tap the locked toggle once -> tap Open App Info -> ⋮ menu -> Allow restricted settings."
+        }
+
+        card.addView(permissionsBadgeText)
+        card.addView(permissionsListText)
+        card.addView(checkPermissionsBtn)
+        card.addView(appInfoBtn)
+        card.addView(restrictedHintText)
+        return card
+    }
+
+    private fun inspectPermissionItems(): List<PermissionItem> {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        val micGranted = MediaStreamHelper.hasAudioPermission(this)
+        val cameraGranted = MediaStreamHelper.hasCameraPermission(this)
+        val filesGranted = FileManagerHelper.hasStoragePermission(this)
+        val batteryUnrestricted = pm.isIgnoringBatteryOptimizations(packageName)
+        val installGranted = packageManager.canRequestPackageInstalls()
+        val accessibilityGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            UiAutomationService.canTakeScreenshot()
+        } else {
+            UiAutomationService.isServiceEnabled()
+        }
+
+        return listOf(
+            PermissionItem("notifications", "Notifications", notificationsGranted, isRuntime = true),
+            PermissionItem("mic", "Microphone", micGranted, isRuntime = true),
+            PermissionItem("camera", "Camera", cameraGranted, isRuntime = true),
+            PermissionItem("files", "All Files Access", filesGranted, isRuntime = Build.VERSION.SDK_INT < Build.VERSION_CODES.R),
+            PermissionItem("battery", "Background Battery", batteryUnrestricted, isRuntime = false),
+            PermissionItem("install", "Install Unknown Apps", installGranted, isRuntime = false),
+            PermissionItem("accessibility", "Accessibility Control", accessibilityGranted, isRuntime = false)
+        )
+    }
+
+    private fun missingRuntimePermissions(): List<String> {
+        val missing = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            missing += Manifest.permission.POST_NOTIFICATIONS
+        }
+        if (!MediaStreamHelper.hasAudioPermission(this)) {
+            missing += Manifest.permission.RECORD_AUDIO
+        }
+        if (!MediaStreamHelper.hasCameraPermission(this)) {
+            missing += Manifest.permission.CAMERA
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && !FileManagerHelper.hasStoragePermission(this)) {
+            missing += Manifest.permission.READ_EXTERNAL_STORAGE
+            missing += Manifest.permission.WRITE_EXTERNAL_STORAGE
+        }
+        return missing.distinct()
+    }
+
+    private fun runLaunchPermissionsCheck() {
+        val missingRuntime = missingRuntimePermissions()
+        refreshPermissionsCheckCard()
+        if (missingRuntime.isNotEmpty()) {
+            launchRuntimePermissionsLauncher.launch(missingRuntime.toTypedArray())
+        } else {
+            showLaunchPermissionsDialogIfNeeded()
+        }
+    }
+
+    private fun refreshPermissionsCheckCard(): List<PermissionItem> {
+        val items = inspectPermissionItems()
+        val onCount = items.count { it.granted }
+        val total = items.size
+        val offCount = total - onCount
+
+        permissionsBadgeText.text = if (offCount == 0) {
+            "Permissions Check: $onCount / $total ON"
+        } else {
+            "Permissions Check: $onCount / $total ON • $offCount OFF"
+        }
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val badgeColor = when {
+            offCount == 0 && isNight -> Color.parseColor("#22C55E")
+            offCount == 0 -> Color.parseColor("#15803D")
+            isNight -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#B45309")
+        }
+        permissionsBadgeText.setTextColor(badgeColor)
+
+        permissionsListText.text = items.joinToString("\n") { item ->
+            val tag = if (item.granted) "[ON ]" else "[OFF]"
+            "$tag ${item.label}"
+        }
+
+        checkPermissionsBtn.isEnabled = offCount > 0
+        checkPermissionsBtn.text = if (offCount == 0) {
+            "All Required Permissions ON"
+        } else {
+            "Grant $offCount OFF Permission(s)"
+        }
+        restrictedHintText.visibility = if (offCount > 0) View.VISIBLE else View.GONE
+        return items
+    }
+
+    private fun showLaunchPermissionsDialogIfNeeded() {
+        activePermissionDialog?.dismiss()
+        activePermissionDialog = null
+
+        val items = refreshPermissionsCheckCard()
+        val nextMissing = items.firstOrNull { !it.granted } ?: return
+
+        val summary = items.joinToString("\n") { item ->
+            val stateLabel = if (item.granted) "ON" else "OFF"
+            "• ${item.label}: $stateLabel"
+        }
+
+        val restrictedNote = if (!items.first { it.id == "accessibility" }.granted) {
+            "\n\nTip: If Android 13–16+ locks Accessibility ('Restricted setting'), tap it once, then choose App Info -> ⋮ -> Allow restricted settings."
+        } else {
+            ""
+        }
+
+        activePermissionDialog = MaterialAlertDialogBuilder(this)
+            .setTitle("Permissions Status Check")
+            .setMessage(
+                "$summary\n\nSome required permissions are OFF. Grant '${nextMissing.label}' to enable full remote access.$restrictedNote"
+            )
+            .setPositiveButton("Enable ${nextMissing.label}") { _, _ ->
+                triggerPermissionRequest(nextMissing)
+            }
+            .setNeutralButton("Open App Info") { _, _ ->
+                awaitingSettingsReturn = true
+                openAppDetailsSettings()
+            }
+            .setNegativeButton("Later") { dialog, _ ->
+                awaitingSettingsReturn = false
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun triggerPermissionRequest(item: PermissionItem) {
+        when (item.id) {
+            "notifications" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) {
+                        awaitingSettingsReturn = true
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        awaitingSettingsReturn = true
+                        openAppDetailsOrNotificationSettings()
+                    }
+                }
+            }
+            "mic" -> {
+                awaitingSettingsReturn = true
+                if (shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    openAppDetailsSettings()
+                }
+            }
+            "camera" -> {
+                awaitingSettingsReturn = true
+                if (shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                } else {
+                    openAppDetailsSettings()
+                }
+            }
+            "files" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    awaitingSettingsReturn = true
+                    requestStoragePermission()
+                } else {
+                    awaitingSettingsReturn = true
+                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
+            }
+            "battery" -> {
+                awaitingSettingsReturn = true
+                requestBatteryExemption()
+            }
+            "install" -> {
+                awaitingSettingsReturn = true
+                requestInstallPermission()
+            }
+            "accessibility" -> {
+                awaitingSettingsReturn = true
+                openAccessibilitySettings()
+            }
+        }
+    }
+
+    private fun appDetailsIntent(): Intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+        }
+
+    private fun launchSettingsSafely(vararg intents: Intent, fallbackLabel: String): Boolean {
+        for (intent in intents) {
+            try {
+                startActivity(intent)
+                return true
+            } catch (_: Exception) {
+                // Try next fallback intent
+            }
+        }
+        Toast.makeText(
+            this,
+            "Open Settings -> Apps -> Remote Support to enable $fallbackLabel",
+            Toast.LENGTH_LONG
+        ).show()
+        return false
+    }
+
+    private fun openAccessibilitySettings() {
+        launchSettingsSafely(
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+            appDetailsIntent(),
+            Intent(Settings.ACTION_SETTINGS),
+            fallbackLabel = "Accessibility"
+        )
+    }
+
+    private fun openAppDetailsOrNotificationSettings() {
+        val candidates = mutableListOf<Intent>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            candidates += Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+        }
+        candidates += appDetailsIntent()
+        candidates += Intent(Settings.ACTION_SETTINGS)
+        launchSettingsSafely(*candidates.toTypedArray(), fallbackLabel = "Notifications")
+    }
+
+    private fun openAppDetailsSettings() {
+        launchSettingsSafely(
+            appDetailsIntent(),
+            Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+            fallbackLabel = "Permissions"
+        )
     }
 
     private fun ensureBackgroundServiceRunning() {
@@ -448,6 +916,7 @@ class MainActivity : AppCompatActivity() {
                 this,
                 Intent(this, MirroringService::class.java).apply {
                     action = MirroringService.ACTION_START_BACKGROUND
+                    putExtra(MirroringService.EXTRA_FROM_UI, true)
                 }
             )
         } catch (_: Exception) {
@@ -459,10 +928,18 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleResumeIntent(intent)
+        val launchedFromHome = intent.action == Intent.ACTION_MAIN &&
+            intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+        if (launchedFromHome) {
+            runLaunchPermissionsCheck()
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        if (NetworkHelper.isAlwaysOnFilesEnabled(this)) {
+            ensureBackgroundServiceRunning()
+        }
         val state = MirroringService.state.value
         if (state.isRunning && state.isPaused && UiAutomationService.canTakeScreenshot()) {
             startService(Intent(this, MirroringService::class.java).apply {
@@ -470,6 +947,16 @@ class MainActivity : AppCompatActivity() {
             })
         }
         renderState(state)
+        if (awaitingSettingsReturn) {
+            awaitingSettingsReturn = false
+            val items = refreshPermissionsCheckCard()
+            if (items.all { it.granted }) {
+                activePermissionDialog?.dismiss()
+                Toast.makeText(this, "All required permissions are ON", Toast.LENGTH_SHORT).show()
+            } else {
+                showLaunchPermissionsDialogIfNeeded()
+            }
+        }
     }
 
     private fun handleResumeIntent(intent: Intent?) {
@@ -483,6 +970,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderState(state: MirrorState) {
+        refreshPermissionsCheckCard()
+
         val addresses = state.addresses.ifEmpty { NetworkHelper.getLocalIpv4Addresses() }
         val screenUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.SERVER_PORT)
         val fileUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.FILE_SERVER_PORT)
@@ -493,54 +982,54 @@ class MainActivity : AppCompatActivity() {
 
         accessibilityStatusText.text = when {
             UiAutomationService.canTakeScreenshot() ->
-                "Touch & Auto-Resume on Unlock: Enabled"
+                "Touch & Auto-Resume on Unlock: ON"
             UiAutomationService.isServiceEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
-                "Touch Control: Enabled (re-toggle Accessibility once to enable Auto-Resume on Unlock)"
+                "Touch Control: ON (re-toggle Accessibility once for Auto-Resume)"
             UiAutomationService.isServiceEnabled() ->
-                "Touch Control Service: Enabled"
+                "Touch Control Service: ON"
             else ->
-                "Touch Control Service: Disabled (view-only until enabled)"
+                "Touch Control Service: OFF (view-only until enabled)"
         }
         accessibilityBtn.isEnabled = !UiAutomationService.canTakeScreenshot()
 
         val hasStorage = FileManagerHelper.hasStoragePermission(this)
         storageStatusText.text = if (hasStorage) {
-            "File Access Permission: Granted"
+            "File Access Permission: ON"
         } else {
-            "File Access Permission: Not Granted (required for Read/Write/Delete)"
+            "File Access Permission: OFF (required for Read/Write/Delete)"
         }
         storageBtn.isEnabled = !hasStorage
 
         val canInstallApks = packageManager.canRequestPackageInstalls()
         installPermissionStatusText.text = if (canInstallApks) {
-            "App Install Permission: Granted"
+            "App Install Permission: ON"
         } else {
-            "App Install Permission: Not Granted (needed to install APKs remotely)"
+            "App Install Permission: OFF (needed to install APKs remotely)"
         }
         installPermissionBtn.isEnabled = !canInstallApks
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
         batteryStatusText.text = if (ignoringBattery) {
-            "Background Keep-Alive: Unrestricted"
+            "Background Keep-Alive: ON (Unrestricted)"
         } else {
-            "Background Keep-Alive: Battery Optimized (may sleep on lock)"
+            "Background Keep-Alive: OFF (Battery Optimized)"
         }
         batteryBtn.isEnabled = !ignoringBattery
 
         val hasMic = MediaStreamHelper.hasAudioPermission(this)
-        micStatusText.text = if (hasMic) {
-            "Microphone Permission: Granted"
-        } else {
-            "Microphone Permission: Not Granted (required for Sound Capture)"
+        micStatusText.text = when {
+            hasMic && state.hardwareMediaArmed -> "Microphone Permission: ON (Background Armed)"
+            hasMic -> "Microphone Permission: ON (Open app / Start to arm)"
+            else -> "Microphone Permission: OFF (required for Sound Capture)"
         }
         micBtn.isEnabled = !hasMic
 
         val hasCamera = MediaStreamHelper.hasCameraPermission(this)
-        cameraStatusText.text = if (hasCamera) {
-            "Camera Permission: Granted"
-        } else {
-            "Camera Permission: Not Granted (required for Camera Access)"
+        cameraStatusText.text = when {
+            hasCamera && state.hardwareMediaArmed -> "Camera Permission: ON (Background Armed)"
+            hasCamera -> "Camera Permission: ON (Open app / Start to arm)"
+            else -> "Camera Permission: OFF (required for Camera Access)"
         }
         cameraBtn.isEnabled = !hasCamera
 
@@ -606,7 +1095,11 @@ class MainActivity : AppCompatActivity() {
                 stopBtn.isEnabled = true
             }
             state.isServiceAlive -> {
-                statusText.text = "Status: File Access & Relay Online (Screen idle)"
+                statusText.text = if (state.hardwareMediaArmed) {
+                    "Status: Files, Camera & Audio Online (Screen idle)"
+                } else {
+                    "Status: File Access & Relay Online (Camera/Mic idle)"
+                }
                 startBtn.text = "Start Screen Share"
                 startBtn.isEnabled = true
                 stopBtn.isEnabled = false
@@ -734,6 +1227,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            awaitingSettingsReturn = false
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             requestMediaProjection()
@@ -748,38 +1242,41 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestStoragePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            try {
-                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+            launchSettingsSafely(
+                Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
                     data = Uri.parse("package:$packageName")
-                }
-                startActivity(intent)
-            } catch (_: Exception) {
-                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
-            }
+                },
+                Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                appDetailsIntent(),
+                Intent(Settings.ACTION_SETTINGS),
+                fallbackLabel = "All Files Access"
+            )
         } else {
             storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
     }
 
     private fun requestBatteryExemption() {
-        try {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        launchSettingsSafely(
+            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                 data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        }
+            },
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            appDetailsIntent(),
+            Intent(Settings.ACTION_SETTINGS),
+            fallbackLabel = "Unrestricted Battery"
+        )
     }
 
     private fun requestInstallPermission() {
-        try {
-            val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+        launchSettingsSafely(
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                 data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
-        }
+            },
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            appDetailsIntent(),
+            Intent(Settings.ACTION_SETTINGS),
+            fallbackLabel = "Install Unknown Apps"
+        )
     }
 }

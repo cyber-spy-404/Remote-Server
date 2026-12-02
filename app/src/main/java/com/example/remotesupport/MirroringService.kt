@@ -101,6 +101,7 @@ data class MirrorState(
     val captureMode: String = "Idle",
     val deviceName: String = "",
     val alwaysOnFiles: Boolean = true,
+    val hardwareMediaArmed: Boolean = false,
     val viewerCount: Int = 0,
     val remoteTouchEnabled: Boolean = true,
     val remoteFilesEnabled: Boolean = true,
@@ -128,6 +129,7 @@ class MirroringService : Service() {
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_RESUME_PROMPT = "extra_resume_prompt"
+        const val EXTRA_FROM_UI = "extra_from_ui"
         const val SERVER_PORT = 8080
         const val FILE_SERVER_PORT = 8081
 
@@ -227,6 +229,12 @@ class MirroringService : Service() {
 
     @Volatile
     private var relayReconnectAttempt: Int = 0
+
+    @Volatile
+    private var holdsCameraFgs: Boolean = false
+
+    @Volatile
+    private var holdsMicFgs: Boolean = false
 
     @Volatile
     private var hasAutoPromptedForUnlock: Boolean = false
@@ -338,14 +346,15 @@ class MirroringService : Service() {
             null -> {
                 // System restarted sticky service after memory trim or process restart
                 if (alwaysOn) {
-                    startBackgroundService()
+                    startBackgroundService(fromUi = false)
                 } else {
                     stopSelf()
                 }
                 return stickyMode
             }
             ACTION_START_BACKGROUND -> {
-                startBackgroundService()
+                val fromUi = intent.getBooleanExtra(EXTRA_FROM_UI, false)
+                startBackgroundService(fromUi = fromUi)
                 return stickyMode
             }
             ACTION_STOP_MIRRORING -> {
@@ -381,6 +390,7 @@ class MirroringService : Service() {
                 return stickyMode
             }
             ACTION_REFRESH_MEDIA -> {
+                val fromUi = intent.getBooleanExtra(EXTRA_FROM_UI, false)
                 val current = _state.value
                 if (!current.remoteAudioInEnabled) {
                     mediaHelper.stopAudioCapture()
@@ -390,6 +400,18 @@ class MirroringService : Service() {
                 }
                 if (!current.remoteCameraEnabled) {
                     mediaHelper.stopCamera()
+                }
+                if (isServiceOrSessionActive()) {
+                    val notif = when {
+                        current.isRunning && current.isPaused -> buildPausedNotification(unlocked = !isDeviceLocked())
+                        current.isRunning -> buildNotification(autoResumed = current.captureMode == "Auto-Resume")
+                        else -> buildBackgroundNotification()
+                    }
+                    applyForegroundWithSafeTypes(
+                        notification = notif,
+                        includeProjection = mediaProjection != null,
+                        canAcquireNewMediaTypes = fromUi
+                    )
                 }
                 return stickyMode
             }
@@ -462,19 +484,13 @@ class MirroringService : Service() {
         projection.registerCallback(callback, mainHandler)
     }
 
-    private fun startBackgroundService() {
+    private fun startBackgroundService(fromUi: Boolean = false) {
         isStopping = false
         createNotificationChannel()
-        val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildBackgroundNotification(),
-            dataSyncType
+        applyForegroundWithSafeTypes(
+            notification = buildBackgroundNotification(),
+            includeProjection = mediaProjection != null,
+            canAcquireNewMediaTypes = fromUi
         )
         ensureCoreInfrastructure()
         val cur = _state.value
@@ -482,12 +498,12 @@ class MirroringService : Service() {
             _state.value = cur.copy(
                 isServiceAlive = true,
                 alwaysOnFiles = NetworkHelper.isAlwaysOnFilesEnabled(this),
-                captureMode = "Files & Relay Ready",
+                captureMode = "Files, Camera & Mic Ready",
                 lastError = null
             )
             broadcastStatusText("SCREEN_IDLE")
         }
-        scheduleIpCheck("File & Relay Service Active", delayMs = 0L)
+        scheduleIpCheck("Background Service Active", delayMs = 0L)
     }
 
     @Synchronized
@@ -530,7 +546,7 @@ class MirroringService : Service() {
         screenWatchdogJob?.cancel()
 
         createNotificationChannel()
-        startProjectionForeground()
+        startProjectionForeground(includeHardwareMedia = true)
 
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -540,7 +556,7 @@ class MirroringService : Service() {
             if (!NetworkHelper.isAlwaysOnFilesEnabled(this)) {
                 stopMirroring()
             } else {
-                startBackgroundService()
+                startBackgroundService(fromUi = true)
             }
             return
         }
@@ -585,29 +601,25 @@ class MirroringService : Service() {
         stopAccessibilityCapture()
         screenWatchdogJob?.cancel()
         screenWatchdogJob = null
-        mediaHelper.stopAll()
+        if (mediaHelper.activeAudioInMode == "playback") {
+            mediaHelper.stopAudioCapture()
+        }
         teardownCaptureOnly()
         latestJpegBytes = null
         hasAutoPromptedForUnlock = false
         acquireKeepAliveLocks(screenAwake = false)
 
-        val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildBackgroundNotification(),
-            dataSyncType
+        applyForegroundWithSafeTypes(
+            notification = buildBackgroundNotification(),
+            includeProjection = false,
+            canAcquireNewMediaTypes = false
         )
 
         _state.value = _state.value.copy(
             isServiceAlive = true,
             isRunning = false,
             isPaused = false,
-            captureMode = "Files & Relay Ready",
+            captureMode = "Files, Camera & Mic Ready",
             alwaysOnFiles = true,
             lastError = null
         )
@@ -670,25 +682,21 @@ class MirroringService : Service() {
         val current = _state.value
         if (!current.isRunning || isStopping) return
         val wasPaused = current.isPaused
-        mediaHelper.stopAll()
         if (teardownProjection) {
             teardownCaptureOnly()
         }
+        if (mediaProjection == null && mediaHelper.activeAudioInMode == "playback") {
+            mediaHelper.stopAudioCapture()
+        }
         acquireKeepAliveLocks(screenAwake = false)
 
-        val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildPausedNotification(unlocked = !isDeviceLocked()),
-            dataSyncType
+        applyForegroundWithSafeTypes(
+            notification = buildPausedNotification(unlocked = !isDeviceLocked()),
+            includeProjection = mediaProjection != null,
+            canAcquireNewMediaTypes = false
         )
 
-        _state.value = current.copy(isPaused = true, captureMode = "Paused")
+        _state.value = _state.value.copy(isPaused = true, captureMode = "Paused")
         if (!wasPaused) {
             broadcastStatusText("CAPTURE_PAUSED")
         }
@@ -780,16 +788,10 @@ class MirroringService : Service() {
         teardownCaptureOnly()
         acquireKeepAliveLocks(screenAwake = current.keepScreenAwake)
 
-        val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(autoResumed = true),
-            dataSyncType
+        applyForegroundWithSafeTypes(
+            notification = buildNotification(autoResumed = true),
+            includeProjection = false,
+            canAcquireNewMediaTypes = false
         )
 
         _state.value = _state.value.copy(
@@ -875,28 +877,75 @@ class MirroringService : Service() {
     }
 
     private fun startProjectionForeground(includeHardwareMedia: Boolean = true) {
-        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            if (includeHardwareMedia && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                val cur = _state.value
-                if (cur.remoteCameraEnabled && MediaStreamHelper.hasCameraPermission(this)) {
-                    mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                }
-                if (cur.remoteAudioInEnabled && MediaStreamHelper.hasAudioPermission(this)) {
-                    mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                }
-            }
-            mask
-        } else {
-            0
-        }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(autoResumed = false),
-            fgType
+        applyForegroundWithSafeTypes(
+            notification = buildNotification(autoResumed = false),
+            includeProjection = true,
+            canAcquireNewMediaTypes = includeHardwareMedia
         )
+    }
+
+    private fun applyForegroundWithSafeTypes(
+        notification: Notification,
+        includeProjection: Boolean,
+        canAcquireNewMediaTypes: Boolean
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+            return
+        }
+        val cur = _state.value
+        val wantCam = cur.remoteCameraEnabled && MediaStreamHelper.hasCameraPermission(this)
+        val wantMic = cur.remoteAudioInEnabled && MediaStreamHelper.hasAudioPermission(this)
+        val allowCam = wantCam && (canAcquireNewMediaTypes || holdsCameraFgs)
+        val allowMic = wantMic && (canAcquireNewMediaTypes || holdsMicFgs)
+
+        // Use SPECIAL_USE on API 34+ (Android 14-16+) so the always-on relay/file carrier is not
+        // constrained by Android 15/16's 6-hour per 24h dataSync FGS cap.
+        val baseType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        }
+
+        var mask = baseType
+        if (includeProjection) {
+            mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        }
+        if (allowCam) {
+            mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        if (allowMic) {
+            mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, mask)
+            holdsCameraFgs = allowCam
+            holdsMicFgs = allowMic
+        } catch (_: Exception) {
+            var fallbackMask = baseType
+            if (includeProjection) {
+                fallbackMask = fallbackMask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fallbackMask)
+                holdsCameraFgs = false
+                holdsMicFgs = false
+            } catch (_: Exception) {
+                holdsCameraFgs = false
+                holdsMicFgs = false
+                if (!isServiceOrSessionActive()) {
+                    stopSelf()
+                }
+                return
+            }
+        }
+        _state.value = _state.value.copy(hardwareMediaArmed = holdsCameraFgs || holdsMicFgs)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        super.onTimeout(startId, fgsType)
+        stopSelf(startId)
     }
 
     private fun teardownCaptureOnly() {
@@ -1372,6 +1421,8 @@ class MirroringService : Service() {
         releaseKeepAliveLocks()
         lastReportedIps = emptySet()
         relayHasViewers = false
+        holdsCameraFgs = false
+        holdsMicFgs = false
         hasAutoPromptedForUnlock = false
 
         _state.value = _state.value.copy(
@@ -1380,6 +1431,7 @@ class MirroringService : Service() {
             isPaused = false,
             captureMode = "Idle",
             deviceName = "",
+            hardwareMediaArmed = false,
             viewerCount = 0,
             addresses = emptyList(),
             relayStatus = null
@@ -1811,8 +1863,8 @@ class MirroringService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Remote Support • File Access Online")
-            .setContentText("Relay & port $FILE_SERVER_PORT files active in background")
+            .setContentTitle("Remote Support • Always-On Ready")
+            .setContentText("Files (port $FILE_SERVER_PORT), Relay, Camera & Mic active")
             .setSmallIcon(R.drawable.ic_stat_remote)
             .setContentIntent(openIntent)
             .setOngoing(true)

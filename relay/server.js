@@ -273,7 +273,10 @@ function serveHtmlFile(res, filePath, isHead) {
       res.end(isHead ? undefined : "Failed to load page: " + err.message);
       return;
     }
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+    });
     res.end(isHead ? undefined : html);
   });
 }
@@ -502,18 +505,12 @@ function handlePhoneConnection(ws) {
     if (text === "SCREEN_IDLE") {
       device.screenSharing = false;
       device.paused = false;
-      device.cameraMode = "off";
-      device.audioInMode = "off";
       device.latestFrame = null;
-      device.latestCameraFrame = null;
       broadcastToDeviceViewersText(device, text);
       broadcastDevicesList();
     } else if (text === "CAPTURE_PAUSED") {
       device.screenSharing = true;
       device.paused = true;
-      device.cameraMode = "off";
-      device.audioInMode = "off";
-      device.latestCameraFrame = null;
       broadcastToDeviceViewersText(device, text);
       broadcastDevicesList();
     } else if (text === "CAPTURE_RESUMED") {
