@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Remote Support browser screen viewer and touch controller." />
   <title>Remote Support Viewer</title>
   <style>
     :root {
@@ -25,51 +26,31 @@
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
       padding: 16px;
       gap: 12px;
     }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 24px;
-      width: 100%;
-      max-width: 360px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
-    h1 { font-size: 1.125rem; margin: 0; }
-    p { margin: 0; color: var(--muted); font-size: 0.9rem; }
-    input {
-      width: 100%;
-      min-height: 44px;
-      padding: 10px 12px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-      font-size: 1.125rem;
-      letter-spacing: 0.25em;
-      text-align: center;
-      font-variant-numeric: tabular-nums;
-    }
     button {
-      min-height: 40px;
+      min-height: 44px;
       padding: 8px 14px;
       border: 1px solid var(--border);
       border-radius: 8px;
       background: var(--accent);
       color: #fff;
       font-weight: 600;
+      font-size: 0.875rem;
       cursor: pointer;
+      transition: transform 150ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    button:active:not(:disabled) { transform: scale(0.96); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    @media (prefers-reduced-motion: reduce) {
+      button { transition: none; }
+      button:active:not(:disabled) { transform: none; }
     }
     button.secondary { background: #334155; }
     button.danger { background: var(--danger); }
-    .error { color: var(--danger); font-size: 0.875rem; min-height: 1.2em; }
     #viewer {
-      display: none;
+      display: flex;
       flex-direction: column;
       align-items: center;
       gap: 12px;
@@ -86,8 +67,9 @@
       padding: 8px 12px;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 12px;
       font-size: 0.875rem;
+      font-variant-numeric: tabular-nums;
     }
     .controls { display: flex; gap: 8px; flex-wrap: wrap; }
     canvas {
@@ -103,17 +85,9 @@
   </style>
 </head>
 <body>
-  <form id="auth-card" class="card">
-    <h1>Remote Support</h1>
-    <p>Enter the 6-digit PIN shown on the phone screen.</p>
-    <input id="pin-input" type="text" inputmode="numeric" maxlength="6" placeholder="000000" required />
-    <button type="submit">Connect</button>
-    <div id="error-msg" class="error" aria-live="polite"></div>
-  </form>
-
   <div id="viewer">
     <div class="toolbar">
-      <span id="status-text" aria-live="polite">Click to tap • Drag to swipe</span>
+      <span id="status-text" aria-live="polite">Connecting to phone...</span>
       <div class="controls">
         <button id="files-btn" type="button" class="secondary">Files</button>
         <button type="button" class="secondary" data-action="back">Back</button>
@@ -127,10 +101,6 @@
   </div>
 
   <script>
-    const authCard = document.getElementById("auth-card");
-    const pinInput = document.getElementById("pin-input");
-    const errorMsg = document.getElementById("error-msg");
-    const viewer = document.getElementById("viewer");
     const statusText = document.getElementById("status-text");
     const filesBtn = document.getElementById("files-btn");
     const reconnectBtn = document.getElementById("reconnect-btn");
@@ -141,9 +111,7 @@
     let ws = null;
     let rendering = false;
     let dragStart = null;
-    let activePin = null;
     let manualDisconnect = false;
-    let hasAuthenticated = false;
     let reconnectTimer = null;
     let heartbeatTimer = null;
     let lastMessageAt = 0;
@@ -175,13 +143,14 @@
       }
     }
 
-    function connectStream(pin) {
+    function connectStream() {
       clearTimers();
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         ws.onclose = null;
         ws.close();
       }
 
+      statusText.textContent = "Connecting to phone...";
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const socket = new WebSocket(`${proto}//${location.host}/stream`);
       socket.binaryType = "blob";
@@ -189,7 +158,7 @@
 
       socket.onopen = () => {
         lastMessageAt = Date.now();
-        socket.send(pin);
+        socket.send("HELLO");
         heartbeatTimer = setInterval(() => {
           if (socket.readyState !== WebSocket.OPEN) return;
           if (Date.now() - lastMessageAt > 12000) {
@@ -204,31 +173,13 @@
         lastMessageAt = Date.now();
         if (typeof event.data === "string") {
           if (event.data === "AUTH_OK") {
-            hasAuthenticated = true;
-            authCard.style.display = "none";
-            viewer.style.display = "flex";
             statusText.textContent = "Connected";
-          } else if (event.data === "AUTH_FAIL") {
-            activePin = null;
-            hasAuthenticated = false;
-            manualDisconnect = true;
-            errorMsg.textContent = "Invalid or expired PIN. Enter current PIN.";
-            viewer.style.display = "none";
-            authCard.style.display = "flex";
-            socket.close();
           } else if (event.data === "CAPTURE_PAUSED") {
-            statusText.textContent = "Phone locked / paused — waiting for friend to unlock & tap Resume";
+            statusText.textContent = "Phone locked / paused — waiting for unlock & resume";
           } else if (event.data === "CAPTURE_RESUMED") {
             statusText.textContent = "Screen share resumed";
           } else if (event.data === "PHONE_OFFLINE") {
-            if (!hasAuthenticated) {
-              activePin = null;
-              manualDisconnect = true;
-              errorMsg.textContent = "Phone not connected to relay yet. Start Remote Session on phone first.";
-              socket.close();
-            } else {
-              statusText.textContent = "Phone disconnected from relay — waiting for phone to reconnect...";
-            }
+            statusText.textContent = "Waiting for phone to connect...";
           } else if (event.data === "TOUCH_ON") {
             statusText.textContent = "Touch active • Click to tap, drag to swipe";
           } else if (event.data === "TOUCH_OFF") {
@@ -253,46 +204,26 @@
       };
 
       socket.onerror = () => {
-        if (!hasAuthenticated) {
-          errorMsg.textContent = "Connection error. Retrying or check phone IP.";
+        if (!manualDisconnect) {
+          statusText.textContent = "Connection error — retrying...";
         }
       };
 
       socket.onclose = () => {
         clearTimers();
         dragStart = null;
-        if (manualDisconnect || !activePin) {
-          viewer.style.display = "none";
-          authCard.style.display = "flex";
+        if (manualDisconnect) {
+          statusText.textContent = "Disconnected — click Reconnect to resume";
           return;
         }
-        if (hasAuthenticated) {
-          statusText.textContent = "Connection lost — reconnecting in 2.5s...";
-          reconnectTimer = setTimeout(() => connectStream(activePin), 2500);
-        } else {
-          viewer.style.display = "none";
-          authCard.style.display = "flex";
-        }
+        statusText.textContent = "Connection lost — reconnecting in 2.5s...";
+        reconnectTimer = setTimeout(connectStream, 2500);
       };
     }
 
-    authCard.addEventListener("submit", (e) => {
-      e.preventDefault();
-      errorMsg.textContent = "";
-      const pin = pinInput.value.trim();
-      if (!pin) return;
-      activePin = pin;
-      manualDisconnect = false;
-      hasAuthenticated = false;
-      connectStream(pin);
-    });
-
     reconnectBtn.addEventListener("click", () => {
-      if (activePin) {
-        manualDisconnect = false;
-        statusText.textContent = "Reconnecting...";
-        connectStream(activePin);
-      }
+      manualDisconnect = false;
+      connectStream();
     });
 
     canvas.addEventListener("pointerdown", (e) => {
@@ -356,11 +287,12 @@
 
     disconnectBtn.addEventListener("click", () => {
       manualDisconnect = true;
-      activePin = null;
-      hasAuthenticated = false;
       clearTimers();
       if (ws) ws.close();
+      statusText.textContent = "Disconnected — click Reconnect to resume";
     });
+
+    connectStream();
   </script>
 </body>
 </html>

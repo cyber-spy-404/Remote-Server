@@ -2,6 +2,7 @@ package com.example.remotesupport
 
 import android.accessibilityservice.AccessibilityService
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -30,6 +31,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
@@ -60,10 +62,9 @@ import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.pingPeriod
 import io.ktor.server.websocket.timeout
 import io.ktor.server.websocket.webSocket
-import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
-import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,6 +76,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -84,18 +86,17 @@ import okio.ByteString
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 
 data class MirrorState(
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
-    val pin: String = "",
+    val captureMode: String = "Idle",
     val viewerCount: Int = 0,
     val remoteTouchEnabled: Boolean = true,
     val remoteFilesEnabled: Boolean = true,
@@ -123,6 +124,7 @@ class MirroringService : Service() {
         private const val CHANNEL_ID = "remote_support_channel"
         private const val NOTIFICATION_ID = 1001
         private const val TARGET_FRAME_INTERVAL_MS = 83L // ~12 FPS
+        private const val ACCESSIBILITY_FRAME_INTERVAL_MS = 380L // Safe above 333ms Android throttle
         private const val JPEG_QUALITY = 50
 
         private val _state = MutableStateFlow(MirrorState())
@@ -142,10 +144,13 @@ class MirroringService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val authenticatedSessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
     private val frameChannel = Channel<ByteArray>(Channel.CONFLATED)
 
     private var mediaProjection: MediaProjection? = null
+    private var activeProjectionCallback: MediaProjection.Callback? = null
+    private var activeCallbackProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
@@ -154,9 +159,12 @@ class MirroringService : Service() {
     private var fileServer: ApplicationEngine? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallbackRegistered: Boolean = false
-    private var unlockReceiverRegistered: Boolean = false
+    private var screenReceiverRegistered: Boolean = false
     private var ipNotifyJob: Job? = null
     private var relayReconnectJob: Job? = null
+    private var accessibilityCaptureJob: Job? = null
+    private var screenWatchdogJob: Job? = null
+    private var pendingUnlockCheckRunnable: Runnable? = null
     private var lastReportedIps: Set<String> = emptySet()
     private var wakeLock: PowerManager.WakeLock? = null
     private var screenWakeLock: PowerManager.WakeLock? = null
@@ -177,7 +185,16 @@ class MirroringService : Service() {
     private var relayConnected: Boolean = false
 
     @Volatile
-    private var sessionPin: String = ""
+    private var relayHasViewers: Boolean = false
+
+    @Volatile
+    private var forceNextFrame: Boolean = false
+
+    @Volatile
+    private var lastCapturedFrameTimeMs: Long = 0L
+
+    @Volatile
+    private var hasAutoPromptedForUnlock: Boolean = false
 
     @Volatile
     private var screenWidth: Int = 1080
@@ -194,23 +211,33 @@ class MirroringService : Service() {
     @Volatile
     private var isStopping: Boolean = false
 
-    private val projectionCallback = object : MediaProjection.Callback() {
-        override fun onStop() {
-            // Android 14 QPR2 / 15+ terminates MediaProjection when the keyguard locks.
-            // Keep Ktor, WebSockets, and PIN alive in paused state so the viewer can resume without reconnecting.
-            if (!isStopping) {
-                pauseCaptureOnSystemStop()
-            }
-        }
-    }
-
-    private val unlockReceiver = object : BroadcastReceiver() {
+    private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_USER_PRESENT) {
-                val current = _state.value
-                if (current.isRunning && current.isPaused && !isStopping) {
-                    val manager = getSystemService(NotificationManager::class.java)
-                    manager.notify(NOTIFICATION_ID, buildPausedNotification(sessionPin, unlocked = true))
+            if (isStopping || !_state.value.isRunning) return
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    pendingUnlockCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingUnlockCheckRunnable = null
+                    hasAutoPromptedForUnlock = false
+                    stopAccessibilityCapture()
+                    screenWatchdogJob?.cancel()
+                    pauseCapture(teardownProjection = false)
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    pendingUnlockCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingUnlockCheckRunnable = null
+                    handleScreenUnlocked()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    pendingUnlockCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val checkRunnable = Runnable {
+                        pendingUnlockCheckRunnable = null
+                        if (!isDeviceLocked()) {
+                            handleScreenUnlocked()
+                        }
+                    }
+                    pendingUnlockCheckRunnable = checkRunnable
+                    mainHandler.postDelayed(checkRunnable, 350L)
                 }
             }
         }
@@ -274,7 +301,9 @@ class MirroringService : Service() {
             }
             ACTION_REFRESH_TOUCH -> {
                 val current = _state.value
-                if (current.isRunning && !current.isPaused) {
+                if (current.isRunning && current.isPaused && !isDeviceLocked() && mediaProjection == null && UiAutomationService.canTakeScreenshot()) {
+                    startAccessibilityCapture()
+                } else if (current.isRunning && !current.isPaused) {
                     val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
                     broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
                 }
@@ -292,7 +321,7 @@ class MirroringService : Service() {
                     if (!_state.value.isRunning) stopSelf()
                     return START_NOT_STICKY
                 }
-                if (_state.value.isRunning && _state.value.isPaused) {
+                if (_state.value.isRunning) {
                     resumeCapture(resultCode, resultData)
                 } else {
                     startMirroring(resultCode, resultData)
@@ -307,18 +336,41 @@ class MirroringService : Service() {
         val projection = mediaProjection ?: return
         val (newWidth, newHeight, _) = getDisplayMetrics()
         if (newWidth != screenWidth || newHeight != screenHeight) {
-            recreateVirtualDisplay(projection)
+            updateOrRecreateVirtualDisplay(projection)
         }
+    }
+
+    private fun isDeviceLocked(): Boolean {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        return km?.isKeyguardLocked == true
+    }
+
+    private fun hasActiveViewers(): Boolean =
+        authenticatedSessions.isNotEmpty() || (relayConnected && relayHasViewers)
+
+    private fun attachProjectionCallback(projection: MediaProjection) {
+        val callback = object : MediaProjection.Callback() {
+            override fun onStop() {
+                if (!isStopping && mediaProjection === projection) {
+                    pauseCaptureOnSystemStop()
+                }
+            }
+        }
+        activeProjectionCallback = callback
+        activeCallbackProjection = projection
+        projection.registerCallback(callback, mainHandler)
     }
 
     private fun startMirroring(resultCode: Int, resultData: Intent) {
         if (_state.value.isRunning) return
         isStopping = false
         latestJpegBytes = null
+        hasAutoPromptedForUnlock = false
+        stopAccessibilityCapture()
+        screenWatchdogJob?.cancel()
 
-        sessionPin = generatePin()
         createNotificationChannel()
-        startProjectionForeground(sessionPin)
+        startProjectionForeground()
 
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -330,53 +382,80 @@ class MirroringService : Service() {
         }
 
         mediaProjection = projection
-        projection.registerCallback(projectionCallback, null)
+        attachProjectionCallback(projection)
 
         acquireKeepAliveLocks(screenAwake = _state.value.keepScreenAwake)
-        registerUnlockReceiver()
+        registerScreenStateReceiver()
 
         val htmlContent = assets.open("index.html").bufferedReader().use { it.readText() }
         val filesHtmlContent = assets.open("files.html").bufferedReader().use { it.readText() }
         startKtorServerAsync(htmlContent)
         startFileServerAsync(filesHtmlContent)
-        startScreenCapture(projection)
 
         val initialIps = NetworkHelper.getLocalIpv4Addresses()
         lastReportedIps = emptySet()
         _state.value = _state.value.copy(
             isRunning = true,
             isPaused = false,
-            pin = sessionPin,
+            captureMode = "MediaProjection",
             viewerCount = 0,
             addresses = initialIps,
             relayStatus = null,
             webhookStatus = null,
             lastError = null
         )
+
+        if (!startScreenCapture(projection)) {
+            if (UiAutomationService.canTakeScreenshot()) {
+                startAccessibilityCapture()
+            } else {
+                pauseCaptureOnSystemStop()
+            }
+        }
+
         registerNetworkMonitor()
         connectRelayIfConfigured()
         scheduleIpCheck("Session started", delayMs = 0L)
     }
 
     private fun resumeCapture(resultCode: Int, resultData: Intent) {
-        startProjectionForeground(sessionPin)
+        stopAccessibilityCapture()
+        screenWatchdogJob?.cancel()
+        teardownCaptureOnly()
+        startProjectionForeground()
 
         val projectionManager =
             getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = projectionManager.getMediaProjection(resultCode, resultData)
         if (projection == null) {
             _state.value = _state.value.copy(lastError = "Failed to resume MediaProjection.")
+            if (!isDeviceLocked() && UiAutomationService.canTakeScreenshot()) {
+                startAccessibilityCapture()
+            }
             return
         }
 
-        teardownCaptureOnly()
+        hasAutoPromptedForUnlock = false
         mediaProjection = projection
-        projection.registerCallback(projectionCallback, null)
+        attachProjectionCallback(projection)
 
         acquireKeepAliveLocks(screenAwake = _state.value.keepScreenAwake)
-        startScreenCapture(projection)
+        forceNextFrame = true
+        _state.value = _state.value.copy(
+            isPaused = false,
+            captureMode = "MediaProjection",
+            lastError = null
+        )
 
-        _state.value = _state.value.copy(isPaused = false, lastError = null)
+        if (!startScreenCapture(projection)) {
+            if (!isDeviceLocked() && UiAutomationService.canTakeScreenshot()) {
+                startAccessibilityCapture()
+            } else {
+                pauseCaptureOnSystemStop()
+            }
+            return
+        }
+
         broadcastStatusText("CAPTURE_RESUMED")
         val touchActive = _state.value.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
         broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
@@ -384,9 +463,20 @@ class MirroringService : Service() {
 
     private fun pauseCaptureOnSystemStop() {
         val current = _state.value
-        if (!current.isRunning || current.isPaused) return
-
+        if (!current.isRunning || isStopping) return
+        stopAccessibilityCapture()
+        screenWatchdogJob?.cancel()
         teardownCaptureOnly()
+        pauseCapture(teardownProjection = false)
+    }
+
+    private fun pauseCapture(teardownProjection: Boolean) {
+        val current = _state.value
+        if (!current.isRunning || isStopping) return
+        val wasPaused = current.isPaused
+        if (teardownProjection) {
+            teardownCaptureOnly()
+        }
         acquireKeepAliveLocks(screenAwake = false)
 
         val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -397,15 +487,197 @@ class MirroringService : Service() {
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            buildPausedNotification(sessionPin, unlocked = false),
+            buildPausedNotification(unlocked = !isDeviceLocked()),
             dataSyncType
         )
 
-        _state.value = current.copy(isPaused = true)
-        broadcastStatusText("CAPTURE_PAUSED")
+        _state.value = current.copy(isPaused = true, captureMode = "Paused")
+        if (!wasPaused) {
+            broadcastStatusText("CAPTURE_PAUSED")
+        }
     }
 
-    private fun startProjectionForeground(pin: String) {
+    private fun handleScreenUnlocked() {
+        val current = _state.value
+        if (isStopping || !current.isRunning || isDeviceLocked()) return
+
+        val projection = mediaProjection
+        if (projection != null) {
+            hasAutoPromptedForUnlock = false
+            resumeActiveProjectionAfterUnlock(projection)
+            return
+        }
+
+        if (UiAutomationService.canTakeScreenshot()) {
+            hasAutoPromptedForUnlock = false
+            startAccessibilityCapture()
+            return
+        }
+
+        if (current.isPaused) {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildPausedNotification(unlocked = true))
+            if (UiAutomationService.isServiceEnabled() && !hasAutoPromptedForUnlock) {
+                hasAutoPromptedForUnlock = true
+                UiAutomationService.launchActivityFromAccessibility(
+                    Intent(this, MainActivity::class.java).apply {
+                        putExtra(EXTRA_RESUME_PROMPT, true)
+                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                )
+            }
+        }
+    }
+
+    private fun resumeActiveProjectionAfterUnlock(projection: MediaProjection) {
+        val unlockedAt = System.currentTimeMillis()
+        acquireKeepAliveLocks(screenAwake = _state.value.keepScreenAwake)
+        forceNextFrame = true
+
+        if (!updateOrRecreateVirtualDisplay(projection)) {
+            teardownCaptureOnly()
+            if (UiAutomationService.canTakeScreenshot()) {
+                startAccessibilityCapture()
+            } else {
+                pauseCaptureOnSystemStop()
+            }
+            return
+        }
+
+        startProjectionForeground()
+        _state.value = _state.value.copy(
+            isPaused = false,
+            captureMode = "MediaProjection",
+            lastError = null
+        )
+        broadcastStatusText("CAPTURE_RESUMED")
+        val touchActive = _state.value.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+        broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+
+        screenWatchdogJob?.cancel()
+        screenWatchdogJob = serviceScope.launch {
+            delay(1500L)
+            if (!isStopping && _state.value.isRunning && !_state.value.isPaused && mediaProjection === projection) {
+                if (lastCapturedFrameTimeMs < unlockedAt && !isDeviceLocked()) {
+                    mainHandler.post {
+                        if (!isStopping && _state.value.isRunning && mediaProjection === projection) {
+                            teardownCaptureOnly()
+                            if (UiAutomationService.canTakeScreenshot()) {
+                                startAccessibilityCapture()
+                            } else {
+                                pauseCaptureOnSystemStop()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startAccessibilityCapture() {
+        val current = _state.value
+        if (isStopping || !current.isRunning || isDeviceLocked()) return
+        if (accessibilityCaptureJob?.isActive == true) return
+        if (!UiAutomationService.canTakeScreenshot()) return
+
+        teardownCaptureOnly()
+        acquireKeepAliveLocks(screenAwake = current.keepScreenAwake)
+
+        val dataSyncType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            buildNotification(autoResumed = true),
+            dataSyncType
+        )
+
+        _state.value = _state.value.copy(
+            isPaused = false,
+            captureMode = "Auto-Resume",
+            lastError = null
+        )
+        broadcastStatusText("CAPTURE_RESUMED")
+        val touchActive = _state.value.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+        broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+
+        forceNextFrame = true
+        accessibilityCaptureJob = serviceScope.launch {
+            var needInitialFrame = true
+            while (!isStopping && _state.value.isRunning && !_state.value.isPaused && mediaProjection == null) {
+                if (isDeviceLocked()) {
+                    mainHandler.post { pauseCapture(teardownProjection = false) }
+                    break
+                }
+                if (!UiAutomationService.canTakeScreenshot()) {
+                    mainHandler.post { pauseCapture(teardownProjection = false) }
+                    break
+                }
+                if (!needInitialFrame && !forceNextFrame && !hasActiveViewers()) {
+                    delay(400L)
+                    continue
+                }
+
+                val (fullW, fullH, _) = getDisplayMetrics()
+                screenWidth = fullW
+                screenHeight = fullH
+                val targetW = max(2, (fullW / 2) and -2)
+                val targetH = max(2, (fullH / 2) and -2)
+
+                val outcome = CompletableDeferred<Int>()
+                val finished = AtomicBoolean(false)
+                UiAutomationService.captureScreenBitmap(
+                    targetWidth = targetW,
+                    targetHeight = targetH,
+                    onSuccess = { bitmap ->
+                        try {
+                            val baos = ByteArrayOutputStream()
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
+                            val jpegBytes = baos.toByteArray()
+                            latestJpegBytes = jpegBytes
+                            val now = System.currentTimeMillis()
+                            lastFrameTimestampMs = now
+                            lastCapturedFrameTimeMs = now
+                            forceNextFrame = false
+                            needInitialFrame = false
+                            if (hasActiveViewers()) {
+                                frameChannel.trySend(jpegBytes)
+                            }
+                        } finally {
+                            bitmap.recycle()
+                            if (finished.compareAndSet(false, true)) outcome.complete(0)
+                        }
+                    },
+                    onFailure = { code ->
+                        if (finished.compareAndSet(false, true)) outcome.complete(code)
+                    }
+                )
+
+                val code = withTimeoutOrNull(2000L) { outcome.await() } ?: -2
+                if (code == 2 /* ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS */) {
+                    mainHandler.post { pauseCapture(teardownProjection = false) }
+                    break
+                }
+                val pauseMs = when (code) {
+                    0 -> ACCESSIBILITY_FRAME_INTERVAL_MS
+                    3 /* ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT */ -> 500L
+                    6 /* ERROR_TAKE_SCREENSHOT_SECURE_WINDOW */ -> 600L
+                    else -> 500L
+                }
+                delay(pauseMs)
+            }
+        }
+    }
+
+    private fun stopAccessibilityCapture() {
+        accessibilityCaptureJob?.cancel()
+        accessibilityCaptureJob = null
+    }
+
+    private fun startProjectionForeground() {
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
@@ -415,7 +687,7 @@ class MirroringService : Service() {
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            buildNotification(pin),
+            buildNotification(autoResumed = false),
             fgType
         )
     }
@@ -432,33 +704,44 @@ class MirroringService : Service() {
         captureThread = null
         captureHandler = null
 
+        val cb = activeProjectionCallback
+        val cbProj = activeCallbackProjection
+        activeProjectionCallback = null
+        activeCallbackProjection = null
+        try {
+            if (cb != null && cbProj != null) {
+                cbProj.unregisterCallback(cb)
+            }
+        } catch (_: Exception) {
+            // Already unregistered
+        }
+
         val oldProjection = mediaProjection
         mediaProjection = null
         try {
-            oldProjection?.unregisterCallback(projectionCallback)
             oldProjection?.stop()
         } catch (_: Exception) {
             // Already stopped by system
         }
     }
 
-    private fun startScreenCapture(projection: MediaProjection) {
-        val thread = HandlerThread("ScreenCaptureThread").apply { start() }
-        captureThread = thread
-        captureHandler = Handler(thread.looper)
-        recreateVirtualDisplay(projection)
+    private fun startScreenCapture(projection: MediaProjection): Boolean {
+        if (captureThread == null || captureHandler == null) {
+            val thread = HandlerThread("ScreenCaptureThread").apply { start() }
+            captureThread = thread
+            captureHandler = Handler(thread.looper)
+        }
+        return updateOrRecreateVirtualDisplay(projection)
     }
 
     @Synchronized
-    private fun recreateVirtualDisplay(projection: MediaProjection) {
-        virtualDisplay?.release()
-        virtualDisplay = null
-
-        imageReader?.setOnImageAvailableListener(null, null)
-        imageReader?.close()
-        imageReader = null
-
-        val handler = captureHandler ?: return
+    private fun updateOrRecreateVirtualDisplay(projection: MediaProjection): Boolean {
+        if (captureThread == null || captureHandler == null) {
+            val thread = HandlerThread("ScreenCaptureThread").apply { start() }
+            captureThread = thread
+            captureHandler = Handler(thread.looper)
+        }
+        val handler = captureHandler ?: return false
         val (fullWidth, fullHeight, densityDpi) = getDisplayMetrics()
         screenWidth = fullWidth
         screenHeight = fullHeight
@@ -466,23 +749,24 @@ class MirroringService : Service() {
         val width = max(2, (fullWidth / 2) and -2)
         val height = max(2, (fullHeight / 2) and -2)
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader = reader
-
-        reader.setOnImageAvailableListener({ r ->
+        val previousReader = imageReader
+        val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        newReader.setOnImageAvailableListener({ r ->
             val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
                 val now = System.currentTimeMillis()
-                val needInitialFrame = latestJpegBytes == null
-                if (!needInitialFrame) {
+                val mustCapture = forceNextFrame || latestJpegBytes == null
+                if (!mustCapture) {
                     if (now - lastFrameTimestampMs < TARGET_FRAME_INTERVAL_MS) {
                         return@setOnImageAvailableListener
                     }
-                    if (authenticatedSessions.isEmpty()) {
+                    if (!hasActiveViewers()) {
                         return@setOnImageAvailableListener
                     }
                 }
+                forceNextFrame = false
                 lastFrameTimestampMs = now
+                lastCapturedFrameTimeMs = now
 
                 val plane = image.planes[0]
                 val buffer = plane.buffer.apply { rewind() }
@@ -513,7 +797,7 @@ class MirroringService : Service() {
 
                 val jpegBytes = baos.toByteArray()
                 latestJpegBytes = jpegBytes
-                if (authenticatedSessions.isNotEmpty()) {
+                if (hasActiveViewers()) {
                     frameChannel.trySend(jpegBytes)
                 }
             } finally {
@@ -521,16 +805,32 @@ class MirroringService : Service() {
             }
         }, handler)
 
-        virtualDisplay = projection.createVirtualDisplay(
-            "RemoteSupportMirror",
-            width,
-            height,
-            densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            handler
-        )
+        return try {
+            val existingVd = virtualDisplay
+            if (existingVd != null) {
+                existingVd.resize(width, height, densityDpi)
+                existingVd.setSurface(newReader.surface)
+            } else {
+                virtualDisplay = projection.createVirtualDisplay(
+                    "RemoteSupportMirror",
+                    width,
+                    height,
+                    densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    newReader.surface,
+                    null,
+                    handler
+                )
+            }
+            imageReader = newReader
+            previousReader?.setOnImageAvailableListener(null, null)
+            previousReader?.close()
+            true
+        } catch (_: Exception) {
+            newReader.setOnImageAvailableListener(null, null)
+            newReader.close()
+            false
+        }
     }
 
     private fun startKtorServerAsync(htmlContent: String) {
@@ -549,40 +849,30 @@ class MirroringService : Service() {
                         }
 
                         webSocket("/stream") {
-                            var isAuthenticated = false
+                            authenticatedSessions.add(this)
+                            updateViewerCount()
+                            forceNextFrame = true
                             try {
+                                send(Frame.Text("AUTH_OK"))
+                                if (_state.value.isPaused) {
+                                    send(Frame.Text("CAPTURE_PAUSED"))
+                                } else {
+                                    sendTouchStatus(this)
+                                }
+                                latestJpegBytes?.let { send(Frame.Binary(true, it)) }
+
                                 for (frame in incoming) {
                                     if (frame !is Frame.Text) continue
                                     val text = frame.readText().trim()
-
-                                    if (!isAuthenticated) {
-                                        if (text == sessionPin) {
-                                            isAuthenticated = true
-                                            authenticatedSessions.add(this)
-                                            updateViewerCount()
-                                            send(Frame.Text("AUTH_OK"))
-                                            if (_state.value.isPaused) {
-                                                send(Frame.Text("CAPTURE_PAUSED"))
-                                            } else {
-                                                sendTouchStatus(this)
-                                            }
-                                            latestJpegBytes?.let { send(Frame.Binary(true, it)) }
-                                        } else {
-                                            send(Frame.Text("AUTH_FAIL"))
-                                            close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Invalid PIN"))
-                                            break
-                                        }
-                                    } else if (text == "PING") {
-                                        send(Frame.Text("PONG"))
-                                    } else {
-                                        handleControlMessage(text)
+                                    when {
+                                        text == "HELLO" -> Unit
+                                        text == "PING" -> send(Frame.Text("PONG"))
+                                        text.startsWith("{") -> handleControlMessage(text)
                                     }
                                 }
                             } finally {
-                                if (isAuthenticated) {
-                                    authenticatedSessions.remove(this)
-                                    updateViewerCount()
-                                }
+                                authenticatedSessions.remove(this)
+                                updateViewerCount()
                             }
                         }
                     }
@@ -683,22 +973,6 @@ class MirroringService : Service() {
     }
 
     private suspend fun authorizeFileCall(call: ApplicationCall): Boolean {
-        val entered = call.request.headers["X-Session-Pin"]?.trim().orEmpty()
-        val expected = sessionPin
-        val pinValid = expected.isNotEmpty() &&
-            entered.isNotEmpty() &&
-            MessageDigest.isEqual(
-                expected.toByteArray(Charsets.UTF_8),
-                entered.toByteArray(Charsets.UTF_8)
-            )
-        if (!pinValid) {
-            call.respondText(
-                "{\"ok\":false,\"error\":\"Invalid or missing Session PIN\"}",
-                ContentType.Application.Json,
-                HttpStatusCode.Unauthorized
-            )
-            return false
-        }
         if (!_state.value.remoteFilesEnabled) {
             call.respondText(
                 "{\"ok\":false,\"error\":\"Remote file access is disabled on phone\"}",
@@ -796,16 +1070,23 @@ class MirroringService : Service() {
         if (isStopping) return
         isStopping = true
 
-        unregisterUnlockReceiver()
+        pendingUnlockCheckRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingUnlockCheckRunnable = null
+        stopAccessibilityCapture()
+        screenWatchdogJob?.cancel()
+        screenWatchdogJob = null
+        unregisterScreenStateReceiver()
         unregisterNetworkMonitor()
         disconnectRelay()
         releaseKeepAliveLocks()
         lastReportedIps = emptySet()
+        relayHasViewers = false
+        hasAutoPromptedForUnlock = false
 
         _state.value = _state.value.copy(
             isRunning = false,
             isPaused = false,
-            pin = "",
+            captureMode = "Idle",
             viewerCount = 0,
             addresses = emptyList(),
             relayStatus = null
@@ -913,29 +1194,34 @@ class MirroringService : Service() {
         wifiLock = null
     }
 
-    private fun registerUnlockReceiver() {
-        if (unlockReceiverRegistered) return
+    private fun registerScreenStateReceiver() {
+        if (screenReceiverRegistered) return
         try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
             ContextCompat.registerReceiver(
                 this,
-                unlockReceiver,
-                IntentFilter(Intent.ACTION_USER_PRESENT),
+                screenStateReceiver,
+                filter,
                 ContextCompat.RECEIVER_EXPORTED
             )
-            unlockReceiverRegistered = true
+            screenReceiverRegistered = true
         } catch (_: Exception) {
-            unlockReceiverRegistered = false
+            screenReceiverRegistered = false
         }
     }
 
-    private fun unregisterUnlockReceiver() {
-        if (!unlockReceiverRegistered) return
+    private fun unregisterScreenStateReceiver() {
+        if (!screenReceiverRegistered) return
         try {
-            unregisterReceiver(unlockReceiver)
+            unregisterReceiver(screenStateReceiver)
         } catch (_: Exception) {
             // Already unregistered
         } finally {
-            unlockReceiverRegistered = false
+            screenReceiverRegistered = false
         }
     }
 
@@ -1043,11 +1329,11 @@ class MirroringService : Service() {
                     return
                 }
                 relayConnected = true
+                forceNextFrame = true
                 val current = _state.value
                 val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
                 val hello = JSONObject()
                     .put("type", "hello")
-                    .put("pin", sessionPin)
                     .put("paused", current.isPaused)
                     .put("touch", touchActive)
                     .toString()
@@ -1057,29 +1343,37 @@ class MirroringService : Service() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text == "VIEWER_JOINED") {
-                    val current = _state.value
-                    if (current.isPaused) {
-                        webSocket.send("CAPTURE_PAUSED")
-                    } else {
-                        val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
-                        webSocket.send(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
-                    }
-                    latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
-                } else {
-                    try {
-                        val obj = JSONObject(text)
-                        if (obj.optString("type") == "fs_req") {
-                            serviceScope.launch {
-                                val reply = FileManagerHelper.handleRelayRpc(obj, _state.value.remoteFilesEnabled)
-                                webSocket.send(reply)
-                            }
-                            return
+                when (text) {
+                    "VIEWER_JOINED" -> {
+                        relayHasViewers = true
+                        forceNextFrame = true
+                        val current = _state.value
+                        if (current.isPaused) {
+                            webSocket.send("CAPTURE_PAUSED")
+                        } else {
+                            val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+                            webSocket.send(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
                         }
-                    } catch (_: Exception) {
-                        // Fall through to control handler
+                        latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
                     }
-                    handleControlMessage(text)
+                    "NO_VIEWERS" -> {
+                        relayHasViewers = false
+                    }
+                    else -> {
+                        try {
+                            val obj = JSONObject(text)
+                            if (obj.optString("type") == "fs_req") {
+                                serviceScope.launch {
+                                    val reply = FileManagerHelper.handleRelayRpc(obj, _state.value.remoteFilesEnabled)
+                                    webSocket.send(reply)
+                                }
+                                return
+                            }
+                        } catch (_: Exception) {
+                            // Fall through to control handler
+                        }
+                        handleControlMessage(text)
+                    }
                 }
             }
 
@@ -1091,6 +1385,7 @@ class MirroringService : Service() {
                 if (relaySocket === webSocket) {
                     relaySocket = null
                     relayConnected = false
+                    relayHasViewers = false
                     if (!isStopping && _state.value.isRunning) {
                         _state.value = _state.value.copy(relayStatus = "Relay closed — retrying...")
                         scheduleRelayReconnect()
@@ -1102,6 +1397,7 @@ class MirroringService : Service() {
                 if (relaySocket === webSocket) {
                     relaySocket = null
                     relayConnected = false
+                    relayHasViewers = false
                     if (!isStopping && _state.value.isRunning) {
                         _state.value = _state.value.copy(relayStatus = "Relay retrying (${t.message ?: "offline"})...")
                         scheduleRelayReconnect()
@@ -1126,6 +1422,7 @@ class MirroringService : Service() {
         relayReconnectJob?.cancel()
         relayReconnectJob = null
         relayConnected = false
+        relayHasViewers = false
         val old = relaySocket
         relaySocket = null
         old?.close(1000, "Session stopped")
@@ -1144,9 +1441,6 @@ class MirroringService : Service() {
         }
     }
 
-    private fun generatePin(): String =
-        String.format("%06d", SecureRandom().nextInt(1_000_000))
-
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -1158,7 +1452,7 @@ class MirroringService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    private fun buildNotification(pin: String): Notification {
+    private fun buildNotification(autoResumed: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -1173,12 +1467,33 @@ class MirroringService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Remote Support Active")
-            .setContentText("Port $SERVER_PORT • Session PIN: $pin")
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(
+                if (autoResumed) "Remote Support Active (Auto-Resumed)" else "Remote Support Active"
+            )
+            .setContentText("Screen port $SERVER_PORT • Files port $FILE_SERVER_PORT")
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentIntent(openIntent)
             .setOngoing(true)
+
+        if (autoResumed) {
+            val highFpsIntent = PendingIntent.getActivity(
+                this,
+                3,
+                Intent(this, MainActivity::class.java).apply {
+                    putExtra(EXTRA_RESUME_PROMPT, true)
+                    addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(
+                android.R.drawable.ic_media_play,
+                "High-FPS Mode",
+                highFpsIntent
+            )
+        }
+
+        return builder
             .addAction(
                 android.R.drawable.ic_media_pause,
                 "Stop Mirroring",
@@ -1187,7 +1502,7 @@ class MirroringService : Service() {
             .build()
     }
 
-    private fun buildPausedNotification(pin: String, unlocked: Boolean): Notification {
+    private fun buildPausedNotification(unlocked: Boolean): Notification {
         val resumeIntent = PendingIntent.getActivity(
             this,
             2,
@@ -1213,7 +1528,7 @@ class MirroringService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
-            .setContentText("Server & PIN ($pin) kept alive • Tap Resume to share screen")
+            .setContentText("Relay & file server kept alive • Tap Resume to share screen")
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setContentIntent(resumeIntent)
             .setOngoing(true)

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Remote Support</string>
-    <string name="accessibility_service_description">Allows authenticated remote support sessions to perform tap, swipe, and navigation actions when enabled by the user.</string>
+    <string name="accessibility_service_description">Allows remote support sessions to perform tap, swipe, navigation actions, and auto-resume screen viewing after unlocking when enabled by the user.</string>
 </resources>

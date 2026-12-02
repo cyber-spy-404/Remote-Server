@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Remote Support browser file manager for reading, uploading, editing, renaming, and deleting files." />
   <title>Remote Support — File Manager</title>
   <style>
     :root {
@@ -30,19 +31,7 @@
       padding: 20px 16px;
       gap: 16px;
     }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 24px;
-      width: 100%;
-      max-width: 380px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      margin-top: 8vh;
-    }
-    h1, h2 { margin: 0; font-size: 1.125rem; }
+    h1, h2 { margin: 0; font-size: 1.125rem; text-wrap: balance; }
     p { margin: 0; color: var(--muted); font-size: 0.9rem; }
     input, textarea {
       width: 100%;
@@ -53,15 +42,8 @@
       color: var(--text);
       font-size: 0.95rem;
     }
-    #pin-input {
-      min-height: 44px;
-      font-size: 1.125rem;
-      letter-spacing: 0.25em;
-      text-align: center;
-      font-variant-numeric: tabular-nums;
-    }
     button {
-      min-height: 40px;
+      min-height: 44px;
       padding: 8px 14px;
       border: 1px solid var(--border);
       border-radius: 8px;
@@ -74,12 +56,19 @@
     }
     button:active:not(:disabled) { transform: scale(0.96); }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
+    @media (prefers-reduced-motion: reduce) {
+      button { transition: none; }
+      button:active:not(:disabled) { transform: none; }
+    }
     button.secondary { background: #334155; }
     button.danger { background: var(--danger); }
-    .error { color: var(--danger); font-size: 0.875rem; min-height: 1.2em; }
-    .status { color: var(--muted); font-size: 0.875rem; }
+    .status {
+      color: var(--muted);
+      font-size: 0.875rem;
+      font-variant-numeric: tabular-nums;
+    }
     #app {
-      display: none;
+      display: flex;
       flex-direction: column;
       gap: 12px;
       width: 100%;
@@ -174,6 +163,7 @@
       flex-direction: column;
       gap: 12px;
       max-height: 90vh;
+      overscroll-behavior: contain;
     }
     textarea#editor-text {
       min-height: 340px;
@@ -186,25 +176,21 @@
       padding: 32px 16px;
       text-align: center;
       color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
     }
   </style>
 </head>
 <body>
-  <form id="auth-card" class="card">
-    <h1>Phone File Manager</h1>
-    <p>Enter the active 6-digit Session PIN shown on the phone.</p>
-    <input id="pin-input" type="text" inputmode="numeric" maxlength="6" placeholder="000000" required />
-    <button type="submit">Unlock Files</button>
-    <div id="auth-error" class="error" aria-live="polite"></div>
-  </form>
-
   <div id="app">
     <div class="topbar">
       <div class="breadcrumbs" id="breadcrumbs"></div>
       <div class="btn-group">
+        <button id="screen-btn" type="button" class="secondary">Screen</button>
         <button id="up-btn" type="button" class="secondary">Up</button>
         <button id="refresh-btn" type="button" class="secondary">Refresh</button>
-        <button id="lock-btn" type="button" class="danger">Lock</button>
       </div>
     </div>
 
@@ -246,16 +232,12 @@
   </div>
 
   <script>
-    const authCard = document.getElementById("auth-card");
-    const pinInput = document.getElementById("pin-input");
-    const authError = document.getElementById("auth-error");
-    const app = document.getElementById("app");
     const breadcrumbs = document.getElementById("breadcrumbs");
     const fileRows = document.getElementById("file-rows");
     const statusMsg = document.getElementById("status-msg");
+    const screenBtn = document.getElementById("screen-btn");
     const upBtn = document.getElementById("up-btn");
     const refreshBtn = document.getElementById("refresh-btn");
-    const lockBtn = document.getElementById("lock-btn");
     const mkdirBtn = document.getElementById("mkdir-btn");
     const newfileBtn = document.getElementById("newfile-btn");
     const uploadBtn = document.getElementById("upload-btn");
@@ -268,13 +250,10 @@
     const editorCancel = document.getElementById("editor-cancel");
     const editorSave = document.getElementById("editor-save");
 
-    let sessionPin = "";
     let currentPath = "";
 
     function apiFetch(url, options = {}) {
-      const headers = new Headers(options.headers || {});
-      headers.set("X-Session-Pin", sessionPin);
-      return fetch(url, { ...options, headers });
+      return fetch(url, options);
     }
 
     function formatSize(bytes, isDir) {
@@ -319,17 +298,36 @@
       }
     }
 
+    function renderErrorState(message) {
+      fileRows.innerHTML = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 4;
+      const box = document.createElement("div");
+      box.className = "empty-state";
+      const label = document.createElement("span");
+      label.textContent = message;
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "secondary";
+      retryBtn.textContent = "Retry";
+      retryBtn.onclick = () => loadDir(currentPath);
+      box.appendChild(label);
+      box.appendChild(retryBtn);
+      td.appendChild(box);
+      tr.appendChild(td);
+      fileRows.appendChild(tr);
+    }
+
     async function loadDir(path) {
       statusMsg.textContent = "Loading...";
       try {
         const res = await apiFetch(`/api/list?path=${encodeURIComponent(path)}`);
-        if (res.status === 401) {
-          lockSession("Session PIN expired or invalid.");
-          return;
-        }
         const data = await res.json();
         if (!res.ok || !data.ok) {
-          statusMsg.textContent = data.error || `Error ${res.status}`;
+          const msg = data.error || `Error ${res.status}`;
+          statusMsg.textContent = msg;
+          renderErrorState(msg);
           return;
         }
         currentPath = data.path || "";
@@ -338,7 +336,9 @@
         renderEntries(data.entries || []);
         statusMsg.textContent = `${(data.entries || []).length} item(s)`;
       } catch (err) {
-        statusMsg.textContent = `Request failed: ${err.message}`;
+        const msg = `Request failed: ${err.message}`;
+        statusMsg.textContent = msg;
+        renderErrorState(msg);
       }
     }
 
@@ -496,35 +496,16 @@
       loadDir(currentPath);
     }
 
-    function lockSession(message = "") {
-      sessionPin = "";
-      authCard.style.display = "flex";
-      app.style.display = "none";
-      authError.textContent = message;
-    }
-
-    authCard.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      authError.textContent = "";
-      const pin = pinInput.value.trim();
-      if (!pin) return;
-      sessionPin = pin;
+    screenBtn.onclick = async () => {
       try {
-        const res = await apiFetch("/api/auth", { method: "POST" });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok) {
-          sessionPin = "";
-          authError.textContent = data.error || "Invalid PIN or session offline.";
+        const res = await fetch("/health");
+        if (res.ok) {
+          location.href = "/";
           return;
         }
-        authCard.style.display = "none";
-        app.style.display = "flex";
-        loadDir("");
-      } catch (err) {
-        sessionPin = "";
-        authError.textContent = `Cannot connect: ${err.message}`;
-      }
-    });
+      } catch (_) {}
+      location.href = `${location.protocol}//${location.hostname}:8080/`;
+    };
 
     upBtn.onclick = () => {
       if (!currentPath) return;
@@ -534,7 +515,6 @@
     };
 
     refreshBtn.onclick = () => loadDir(currentPath);
-    lockBtn.onclick = () => lockSession();
 
     mkdirBtn.onclick = async () => {
       const name = prompt("New folder name:");
@@ -600,11 +580,19 @@
       loadDir(currentPath);
     };
 
+    editorBackdrop.addEventListener("click", (e) => {
+      if (e.target === editorBackdrop) {
+        editorBackdrop.style.display = "none";
+      }
+    });
+
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && editorBackdrop.style.display === "flex") {
         editorBackdrop.style.display = "none";
       }
     });
+
+    loadDir("");
   </script>
 </body>
 </html>

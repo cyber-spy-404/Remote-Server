@@ -18,7 +18,6 @@ const MAX_VIEWER_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
 
 let phoneSocket = null;
-let activePin = "";
 let phonePaused = false;
 let phoneTouch = false;
 let latestFrame = null;
@@ -33,26 +32,16 @@ function safeSendText(ws, text) {
 
 function broadcastToViewersText(text) {
   for (const viewer of viewers) {
-    if (viewer.authenticated) {
-      safeSendText(viewer, text);
-    }
+    safeSendText(viewer, text);
   }
 }
 
 function broadcastToViewersBinary(data) {
   for (const viewer of viewers) {
-    if (!viewer.authenticated || viewer.readyState !== WebSocket.OPEN) continue;
+    if (viewer.readyState !== WebSocket.OPEN) continue;
     if (viewer.bufferedAmount > MAX_VIEWER_BUFFER_BYTES) continue;
     viewer.send(data, { binary: true });
   }
-}
-
-function pinsEqual(a, b) {
-  if (!a || !b) return false;
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function sendJson(res, status, obj) {
@@ -104,14 +93,8 @@ function rejectPendingFsCalls(reason) {
 
 async function handleFileApi(req, res, parsedUrl) {
   const urlPath = parsedUrl.pathname;
-  if (!phoneSocket || phoneSocket.readyState !== WebSocket.OPEN || !activePin) {
+  if (!phoneSocket || phoneSocket.readyState !== WebSocket.OPEN) {
     sendJson(res, 503, { ok: false, error: "Phone is not connected to relay" });
-    return;
-  }
-
-  const pin = String(req.headers["x-session-pin"] || "").trim();
-  if (!pinsEqual(pin, activePin)) {
-    sendJson(res, 401, { ok: false, error: "Invalid or missing Session PIN" });
     return;
   }
 
@@ -208,7 +191,7 @@ const server = http.createServer((req, res) => {
     sendJson(res, 200, {
       ok: true,
       phoneConnected: Boolean(phoneSocket && phoneSocket.readyState === WebSocket.OPEN),
-      viewers: [...viewers].filter((v) => v.authenticated).length,
+      viewers: viewers.size,
     });
     return;
   }
@@ -264,31 +247,18 @@ function handlePhoneConnection(ws) {
     if (!registered) {
       try {
         const msg = JSON.parse(text);
-        if (msg.type === "hello" && typeof msg.pin === "string" && msg.pin.length > 0) {
-          const previousPin = activePin;
-          activePin = msg.pin;
+        if (msg.type === "hello") {
           phonePaused = Boolean(msg.paused);
           phoneTouch = Boolean(msg.touch);
           registered = true;
           console.log(`[relay] Phone registered (paused=${phonePaused}, touch=${phoneTouch})`);
 
-          if (previousPin && previousPin !== activePin) {
-            latestFrame = null;
-            for (const viewer of viewers) {
-              if (viewer.authenticated) {
-                safeSendText(viewer, "AUTH_FAIL");
-                viewer.close(1008, "Session PIN rotated");
-              }
-            }
-          } else {
-            broadcastToViewersText(phonePaused ? "CAPTURE_PAUSED" : "CAPTURE_RESUMED");
-            if (!phonePaused) {
-              broadcastToViewersText(phoneTouch ? "TOUCH_ON" : "TOUCH_OFF");
-            }
-            if ([...viewers].some((v) => v.authenticated)) {
-              safeSendText(ws, "VIEWER_JOINED");
-            }
+          broadcastToViewersText("AUTH_OK");
+          broadcastToViewersText(phonePaused ? "CAPTURE_PAUSED" : "CAPTURE_RESUMED");
+          if (!phonePaused) {
+            broadcastToViewersText(phoneTouch ? "TOUCH_ON" : "TOUCH_OFF");
           }
+          safeSendText(ws, viewers.size > 0 ? "VIEWER_JOINED" : "NO_VIEWERS");
         }
       } catch (_err) {
         // Ignore invalid hello
@@ -329,6 +299,9 @@ function handlePhoneConnection(ws) {
   ws.on("close", () => {
     if (phoneSocket === ws) {
       phoneSocket = null;
+      phonePaused = false;
+      phoneTouch = false;
+      latestFrame = null;
       rejectPendingFsCalls("Phone disconnected from relay");
       console.log("[relay] Phone disconnected");
       broadcastToViewersText("PHONE_OFFLINE");
@@ -344,35 +317,28 @@ function handlePhoneConnection(ws) {
 }
 
 function handleViewerConnection(ws) {
-  ws.authenticated = false;
   viewers.add(ws);
+
+  if (phoneSocket && phoneSocket.readyState === WebSocket.OPEN) {
+    safeSendText(ws, "AUTH_OK");
+    if (phonePaused) {
+      safeSendText(ws, "CAPTURE_PAUSED");
+    } else {
+      safeSendText(ws, phoneTouch ? "TOUCH_ON" : "TOUCH_OFF");
+    }
+    if (latestFrame) {
+      ws.send(latestFrame, { binary: true });
+    }
+    safeSendText(phoneSocket, "VIEWER_JOINED");
+  } else {
+    safeSendText(ws, "PHONE_OFFLINE");
+  }
 
   ws.on("message", (data, isBinary) => {
     if (isBinary) return;
     const text = data.toString("utf8").trim();
 
-    if (!ws.authenticated) {
-      if (!phoneSocket || phoneSocket.readyState !== WebSocket.OPEN || !activePin) {
-        safeSendText(ws, "PHONE_OFFLINE");
-        ws.close(1013, "Phone offline");
-        return;
-      }
-      if (pinsEqual(text, activePin)) {
-        ws.authenticated = true;
-        safeSendText(ws, "AUTH_OK");
-        if (phonePaused) {
-          safeSendText(ws, "CAPTURE_PAUSED");
-        } else {
-          safeSendText(ws, phoneTouch ? "TOUCH_ON" : "TOUCH_OFF");
-        }
-        if (latestFrame) {
-          ws.send(latestFrame, { binary: true });
-        }
-        safeSendText(phoneSocket, "VIEWER_JOINED");
-      } else {
-        safeSendText(ws, "AUTH_FAIL");
-        ws.close(1008, "Invalid PIN");
-      }
+    if (text === "HELLO") {
       return;
     }
 
@@ -388,13 +354,15 @@ function handleViewerConnection(ws) {
     }
   });
 
-  ws.on("close", () => {
+  function onViewerGone() {
     viewers.delete(ws);
-  });
+    if (viewers.size === 0 && phoneSocket && phoneSocket.readyState === WebSocket.OPEN) {
+      safeSendText(phoneSocket, "NO_VIEWERS");
+    }
+  }
 
-  ws.on("error", () => {
-    viewers.delete(ws);
-  });
+  ws.on("close", onViewerGone);
+  ws.on("error", onViewerGone);
 }
 
 const heartbeat = setInterval(() => {

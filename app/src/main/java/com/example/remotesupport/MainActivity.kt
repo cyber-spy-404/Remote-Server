@@ -31,9 +31,9 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private lateinit var ipText: TextView
-    private lateinit var pinText: TextView
     private lateinit var statusText: TextView
     private lateinit var accessibilityStatusText: TextView
+    private lateinit var accessibilityBtn: Button
     private lateinit var storageStatusText: TextView
     private lateinit var storageBtn: Button
     private lateinit var batteryStatusText: TextView
@@ -101,10 +101,6 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
             setPadding(0, 0, 0, 16)
         }
-        pinText = TextView(this).apply {
-            textSize = 26f
-            setPadding(0, 0, 0, 16)
-        }
         statusText = TextView(this).apply {
             textSize = 14f
             setPadding(0, 0, 0, 24)
@@ -114,8 +110,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 12)
         }
 
-        val accessibilityBtn = Button(this).apply {
-            text = "Open Accessibility Settings (Enable Touch)"
+        accessibilityBtn = Button(this).apply {
+            text = "Open Accessibility Settings (Touch & Auto-Resume)"
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
@@ -247,7 +243,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(ipText)
-        root.addView(pinText)
         root.addView(statusText)
         root.addView(accessibilityStatusText)
         root.addView(accessibilityBtn)
@@ -293,14 +288,20 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        renderState(MirroringService.state.value)
+        val state = MirroringService.state.value
+        if (state.isRunning && state.isPaused && UiAutomationService.canTakeScreenshot()) {
+            startService(Intent(this, MirroringService::class.java).apply {
+                action = MirroringService.ACTION_REFRESH_TOUCH
+            })
+        }
+        renderState(state)
     }
 
     private fun handleResumeIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(MirroringService.EXTRA_RESUME_PROMPT, false) == true) {
             intent.removeExtra(MirroringService.EXTRA_RESUME_PROMPT)
             val state = MirroringService.state.value
-            if (state.isRunning && state.isPaused) {
+            if (state.isRunning && (state.isPaused || state.captureMode == "Auto-Resume")) {
                 requestMediaProjection()
             }
         }
@@ -312,11 +313,17 @@ class MainActivity : AppCompatActivity() {
         val fileUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.FILE_SERVER_PORT)
         ipText.text = "Screen (Port ${MirroringService.SERVER_PORT}):\n$screenUrls\n\nFiles (Port ${MirroringService.FILE_SERVER_PORT}):\n$fileUrls"
 
-        accessibilityStatusText.text = if (UiAutomationService.isServiceEnabled()) {
-            "Touch Control Service: Enabled"
-        } else {
-            "Touch Control Service: Disabled (view-only until enabled)"
+        accessibilityStatusText.text = when {
+            UiAutomationService.canTakeScreenshot() ->
+                "Touch & Auto-Resume on Unlock: Enabled"
+            UiAutomationService.isServiceEnabled() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                "Touch Control: Enabled (re-toggle Accessibility once to enable Auto-Resume on Unlock)"
+            UiAutomationService.isServiceEnabled() ->
+                "Touch Control Service: Enabled"
+            else ->
+                "Touch Control Service: Disabled (view-only until enabled)"
         }
+        accessibilityBtn.isEnabled = !UiAutomationService.canTakeScreenshot()
 
         val hasStorage = FileManagerHelper.hasStoragePermission(this)
         storageStatusText.text = if (hasStorage) {
@@ -368,21 +375,24 @@ class MainActivity : AppCompatActivity() {
 
         when {
             state.isRunning && state.isPaused -> {
-                pinText.text = "Session PIN: ${state.pin}"
-                statusText.text = "Status: Paused (Phone locked — tap Resume Mirroring)"
+                statusText.text = "Status: Paused (Phone locked)"
                 startBtn.text = "Resume Mirroring"
                 startBtn.isEnabled = true
                 stopBtn.isEnabled = true
             }
+            state.isRunning && state.captureMode == "Auto-Resume" -> {
+                statusText.text = "Status: Active (Auto-Resumed • ${state.viewerCount} local viewer(s))"
+                startBtn.text = "Switch to High-FPS Mode"
+                startBtn.isEnabled = true
+                stopBtn.isEnabled = true
+            }
             state.isRunning -> {
-                pinText.text = "Session PIN: ${state.pin}"
                 statusText.text = "Status: Active (${state.viewerCount} local viewer(s))"
                 startBtn.text = "Start Remote Session"
                 startBtn.isEnabled = false
                 stopBtn.isEnabled = true
             }
             else -> {
-                pinText.text = "Session PIN: ------"
                 statusText.text = state.lastError?.let { "Error: $it" } ?: "Status: Idle"
                 startBtn.text = "Start Remote Session"
                 startBtn.isEnabled = true
@@ -475,7 +485,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onStartClicked() {
         val state = MirroringService.state.value
-        if (state.isRunning && state.isPaused) {
+        if (state.isRunning && (state.isPaused || state.captureMode == "Auto-Resume")) {
             requestMediaProjection()
             return
         }
