@@ -1,0 +1,524 @@
+package com.example.remotesupport
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.materialswitch.MaterialSwitch
+import kotlinx.coroutines.launch
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var ipText: TextView
+    private lateinit var pinText: TextView
+    private lateinit var statusText: TextView
+    private lateinit var accessibilityStatusText: TextView
+    private lateinit var storageStatusText: TextView
+    private lateinit var storageBtn: Button
+    private lateinit var batteryStatusText: TextView
+    private lateinit var batteryBtn: Button
+    private lateinit var relayInput: EditText
+    private lateinit var relayStatusText: TextView
+    private lateinit var webhookInput: EditText
+    private lateinit var webhookStatusText: TextView
+    private lateinit var touchSwitch: MaterialSwitch
+    private lateinit var filesSwitch: MaterialSwitch
+    private lateinit var keepAwakeSwitch: MaterialSwitch
+    private lateinit var startBtn: Button
+    private lateinit var stopBtn: Button
+
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Toast.makeText(
+            this,
+            if (granted) "Storage access granted" else "Storage permission denied",
+            Toast.LENGTH_SHORT
+        ).show()
+        renderState(MirroringService.state.value)
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(
+                this,
+                "Notification permission is recommended for the Stop Mirroring control.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        requestMediaProjection()
+    }
+
+    private val mediaProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            val intent = Intent(this, MirroringService::class.java).apply {
+                action = MirroringService.ACTION_START
+                putExtra(MirroringService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(MirroringService.EXTRA_RESULT_DATA, result.data)
+            }
+            ContextCompat.startForegroundService(this, intent)
+        } else {
+            Toast.makeText(this, "Screen capture permission denied.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val scroll = ScrollView(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(48, 64, 48, 48)
+        }
+
+        ipText = TextView(this).apply {
+            textSize = 15f
+            setPadding(0, 0, 0, 16)
+        }
+        pinText = TextView(this).apply {
+            textSize = 26f
+            setPadding(0, 0, 0, 16)
+        }
+        statusText = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 0, 0, 24)
+        }
+        accessibilityStatusText = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 0, 0, 12)
+        }
+
+        val accessibilityBtn = Button(this).apply {
+            text = "Open Accessibility Settings (Enable Touch)"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
+
+        storageStatusText = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 16, 0, 8)
+        }
+
+        storageBtn = Button(this).apply {
+            text = "Grant File Access Permission"
+            setOnClickListener { requestStoragePermission() }
+        }
+
+        batteryStatusText = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 16, 0, 8)
+        }
+
+        batteryBtn = Button(this).apply {
+            text = "Keep Alive in Background (Disable Battery Optimization)"
+            setOnClickListener { requestBatteryExemption() }
+        }
+
+        touchSwitch = MaterialSwitch(this).apply {
+            text = "Allow Remote Touch Control"
+            isChecked = MirroringService.state.value.remoteTouchEnabled
+            setPadding(0, 16, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                MirroringService.setRemoteTouchEnabled(isChecked)
+                if (MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_REFRESH_TOUCH
+                    })
+                }
+            }
+        }
+
+        filesSwitch = MaterialSwitch(this).apply {
+            text = "Allow Remote File Access (Port 8081 / Relay)"
+            isChecked = MirroringService.state.value.remoteFilesEnabled
+            setPadding(0, 8, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                MirroringService.setRemoteFilesEnabled(isChecked)
+            }
+        }
+
+        keepAwakeSwitch = MaterialSwitch(this).apply {
+            text = "Prevent Auto-Lock (Keep Screen Awake)"
+            isChecked = MirroringService.state.value.keepScreenAwake
+            setPadding(0, 8, 0, 24)
+            setOnCheckedChangeListener { _, isChecked ->
+                MirroringService.setKeepScreenAwake(isChecked)
+                if (MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_REFRESH_LOCKS
+                    })
+                }
+            }
+        }
+
+        relayInput = EditText(this).apply {
+            hint = "Relay URL (https://....trycloudflare.com, optional)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(NetworkHelper.getSavedRelayUrl(this@MainActivity))
+            setSingleLine(true)
+        }
+
+        relayStatusText = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 8, 0, 8)
+        }
+
+        val saveRelayBtn = Button(this).apply {
+            text = "Save Relay URL"
+            setOnClickListener {
+                if (saveRelayFromInput(showToast = true) && MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_REFRESH_RELAY
+                    })
+                }
+            }
+        }
+
+        webhookInput = EditText(this).apply {
+            hint = "Discord Webhook URL (https://discord.com/api/webhooks/...)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(NetworkHelper.getSavedWebhookUrl(this@MainActivity))
+            setSingleLine(true)
+        }
+
+        webhookStatusText = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 8, 0, 12)
+        }
+
+        val webhookRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, 4, 0, 24)
+        }
+
+        val saveWebhookBtn = Button(this).apply {
+            text = "Save Webhook"
+            setOnClickListener { saveWebhookFromInput(showToast = true) }
+        }
+
+        val testWebhookBtn = Button(this).apply {
+            text = "Test Discord"
+            setOnClickListener { testDiscordWebhook() }
+        }
+
+        webhookRow.addView(saveWebhookBtn)
+        webhookRow.addView(testWebhookBtn)
+
+        startBtn = Button(this).apply {
+            text = "Start Remote Session"
+            setOnClickListener { onStartClicked() }
+        }
+
+        stopBtn = Button(this).apply {
+            text = "Stop Mirroring"
+            setOnClickListener {
+                startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                    action = MirroringService.ACTION_STOP
+                })
+            }
+        }
+
+        root.addView(ipText)
+        root.addView(pinText)
+        root.addView(statusText)
+        root.addView(accessibilityStatusText)
+        root.addView(accessibilityBtn)
+        root.addView(storageStatusText)
+        root.addView(storageBtn)
+        root.addView(batteryStatusText)
+        root.addView(batteryBtn)
+        root.addView(touchSwitch)
+        root.addView(filesSwitch)
+        root.addView(keepAwakeSwitch)
+        root.addView(relayInput)
+        root.addView(relayStatusText)
+        root.addView(saveRelayBtn)
+        root.addView(webhookInput)
+        root.addView(webhookStatusText)
+        root.addView(webhookRow)
+        root.addView(startBtn)
+        root.addView(stopBtn)
+        scroll.addView(root)
+        setContentView(scroll)
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                MirroringService.state.collect { state -> renderState(state) }
+            }
+        }
+
+        handleResumeIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleResumeIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        renderState(MirroringService.state.value)
+    }
+
+    private fun handleResumeIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(MirroringService.EXTRA_RESUME_PROMPT, false) == true) {
+            intent.removeExtra(MirroringService.EXTRA_RESUME_PROMPT)
+            val state = MirroringService.state.value
+            if (state.isRunning && state.isPaused) {
+                requestMediaProjection()
+            }
+        }
+    }
+
+    private fun renderState(state: MirrorState) {
+        val addresses = state.addresses.ifEmpty { NetworkHelper.getLocalIpv4Addresses() }
+        val screenUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.SERVER_PORT)
+        val fileUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.FILE_SERVER_PORT)
+        ipText.text = "Screen (Port ${MirroringService.SERVER_PORT}):\n$screenUrls\n\nFiles (Port ${MirroringService.FILE_SERVER_PORT}):\n$fileUrls"
+
+        accessibilityStatusText.text = if (UiAutomationService.isServiceEnabled()) {
+            "Touch Control Service: Enabled"
+        } else {
+            "Touch Control Service: Disabled (view-only until enabled)"
+        }
+
+        val hasStorage = FileManagerHelper.hasStoragePermission(this)
+        storageStatusText.text = if (hasStorage) {
+            "File Access Permission: Granted"
+        } else {
+            "File Access Permission: Not Granted (required for Read/Write/Delete)"
+        }
+        storageBtn.isEnabled = !hasStorage
+
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
+        batteryStatusText.text = if (ignoringBattery) {
+            "Background Keep-Alive: Unrestricted"
+        } else {
+            "Background Keep-Alive: Battery Optimized (may sleep on lock)"
+        }
+        batteryBtn.isEnabled = !ignoringBattery
+
+        if (touchSwitch.isChecked != state.remoteTouchEnabled) {
+            touchSwitch.isChecked = state.remoteTouchEnabled
+        }
+        if (filesSwitch.isChecked != state.remoteFilesEnabled) {
+            filesSwitch.isChecked = state.remoteFilesEnabled
+        }
+        if (keepAwakeSwitch.isChecked != state.keepScreenAwake) {
+            keepAwakeSwitch.isChecked = state.keepScreenAwake
+        }
+
+        if (state.isRunning && !state.isPaused && state.keepScreenAwake) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        val savedRelay = NetworkHelper.getSavedRelayUrl(this)
+        relayStatusText.text = when {
+            state.relayStatus != null -> state.relayStatus
+            savedRelay.isNotEmpty() -> "Relay configured: $savedRelay"
+            else -> "Relay not set (paste PC relay URL for 4G/5G / internet)"
+        }
+
+        if (state.webhookStatus != null) {
+            webhookStatusText.text = state.webhookStatus
+        } else if (NetworkHelper.getSavedWebhookUrl(this).isNotEmpty()) {
+            webhookStatusText.text = "Discord webhook configured (notifies on IP change)"
+        } else {
+            webhookStatusText.text = "Discord webhook not set (optional)"
+        }
+
+        when {
+            state.isRunning && state.isPaused -> {
+                pinText.text = "Session PIN: ${state.pin}"
+                statusText.text = "Status: Paused (Phone locked — tap Resume Mirroring)"
+                startBtn.text = "Resume Mirroring"
+                startBtn.isEnabled = true
+                stopBtn.isEnabled = true
+            }
+            state.isRunning -> {
+                pinText.text = "Session PIN: ${state.pin}"
+                statusText.text = "Status: Active (${state.viewerCount} local viewer(s))"
+                startBtn.text = "Start Remote Session"
+                startBtn.isEnabled = false
+                stopBtn.isEnabled = true
+            }
+            else -> {
+                pinText.text = "Session PIN: ------"
+                statusText.text = state.lastError?.let { "Error: $it" } ?: "Status: Idle"
+                startBtn.text = "Start Remote Session"
+                startBtn.isEnabled = true
+                stopBtn.isEnabled = false
+            }
+        }
+    }
+
+    private fun saveRelayFromInput(showToast: Boolean): Boolean {
+        val raw = relayInput.text.toString().trim()
+        if (raw.isEmpty()) {
+            NetworkHelper.saveRelayUrl(this, "")
+            relayStatusText.text = "Relay cleared (direct LAN/VPN mode only)"
+            if (showToast) Toast.makeText(this, "Relay URL cleared", Toast.LENGTH_SHORT).show()
+            return true
+        }
+        val normalized = NetworkHelper.normalizeRelayWebSocketUrl(raw)
+        if (normalized == null) {
+            relayStatusText.text = "Invalid Relay URL"
+            if (showToast) {
+                Toast.makeText(
+                    this,
+                    "Enter a valid Relay URL (e.g. https://xxxx.trycloudflare.com)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return false
+        }
+        NetworkHelper.saveRelayUrl(this, raw)
+        relayStatusText.text = "Relay saved ($normalized)"
+        if (showToast) Toast.makeText(this, "Relay URL saved", Toast.LENGTH_SHORT).show()
+        return true
+    }
+
+    private fun saveWebhookFromInput(showToast: Boolean): Boolean {
+        val url = webhookInput.text.toString().trim()
+        if (url.isEmpty()) {
+            NetworkHelper.saveWebhookUrl(this, "")
+            webhookStatusText.text = "Discord webhook cleared"
+            if (showToast) Toast.makeText(this, "Webhook cleared", Toast.LENGTH_SHORT).show()
+            return true
+        }
+        if (!NetworkHelper.isValidDiscordWebhook(url)) {
+            webhookStatusText.text = "Invalid Discord webhook URL"
+            if (showToast) {
+                Toast.makeText(
+                    this,
+                    "Enter a valid https://discord.com/api/webhooks/... URL",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return false
+        }
+        NetworkHelper.saveWebhookUrl(this, url)
+        webhookStatusText.text = "Discord webhook saved"
+        if (showToast) Toast.makeText(this, "Discord webhook saved", Toast.LENGTH_SHORT).show()
+        return true
+    }
+
+    private fun testDiscordWebhook() {
+        if (!saveWebhookFromInput(showToast = false)) {
+            Toast.makeText(
+                this,
+                "Enter a valid Discord webhook URL first",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val url = NetworkHelper.getSavedWebhookUrl(this)
+        if (url.isEmpty()) {
+            Toast.makeText(this, "Enter a Discord webhook URL first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val addresses = NetworkHelper.getLocalIpv4Addresses()
+        val message = buildString {
+            append("Remote Support test notification\n")
+            append("Screen Port: ").append(MirroringService.SERVER_PORT)
+            append(" | Files Port: ").append(MirroringService.FILE_SERVER_PORT).append('\n')
+            append(NetworkHelper.formatAddressUrls(addresses, MirroringService.SERVER_PORT))
+        }
+        webhookStatusText.text = "Sending test message..."
+        lifecycleScope.launch {
+            val result = NetworkHelper.sendDiscordMessage(url, message)
+            webhookStatusText.text = result.fold(
+                onSuccess = { "Discord test message sent" },
+                onFailure = { "Discord error: ${it.message}" }
+            )
+        }
+    }
+
+    private fun onStartClicked() {
+        val state = MirroringService.state.value
+        if (state.isRunning && state.isPaused) {
+            requestMediaProjection()
+            return
+        }
+        val typedRelay = relayInput.text.toString().trim()
+        if (typedRelay.isNotEmpty() && !saveRelayFromInput(showToast = true)) {
+            return
+        }
+        val typedWebhook = webhookInput.text.toString().trim()
+        if (typedWebhook.isNotEmpty() && !saveWebhookFromInput(showToast = true)) {
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            requestMediaProjection()
+        }
+    }
+
+    private fun requestMediaProjection() {
+        val projectionManager =
+            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+    }
+
+    private fun requestStoragePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+            } catch (_: Exception) {
+                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        } else {
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+
+    private fun requestBatteryExemption() {
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+    }
+}

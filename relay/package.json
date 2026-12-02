@@ -1,0 +1,15 @@
+{
+  "name": "remote-support-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WebSocket relay website for Remote Support (Render / Railway / Fly.io / local)",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

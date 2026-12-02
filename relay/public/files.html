@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Remote Support — File Manager</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-elevated: #273449;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px 16px;
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+      width: 100%;
+      max-width: 380px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-top: 8vh;
+    }
+    h1, h2 { margin: 0; font-size: 1.125rem; }
+    p { margin: 0; color: var(--muted); font-size: 0.9rem; }
+    input, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+    #pin-input {
+      min-height: 44px;
+      font-size: 1.125rem;
+      letter-spacing: 0.25em;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+    button {
+      min-height: 40px;
+      padding: 8px 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      font-size: 0.875rem;
+      cursor: pointer;
+      transition: transform 150ms cubic-bezier(0.2, 0, 0, 1);
+    }
+    button:active:not(:disabled) { transform: scale(0.96); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: #334155; }
+    button.danger { background: var(--danger); }
+    .error { color: var(--danger); font-size: 0.875rem; min-height: 1.2em; }
+    .status { color: var(--muted); font-size: 0.875rem; }
+    #app {
+      display: none;
+      flex-direction: column;
+      gap: 12px;
+      width: 100%;
+      max-width: 1040px;
+    }
+    .topbar, .actions-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    .row-actions, .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .breadcrumbs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+      font-size: 0.9rem;
+    }
+    .breadcrumbs button {
+      min-height: 32px;
+      padding: 4px 10px;
+      background: var(--surface-elevated);
+    }
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+    }
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    td.num, th.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+    .name-btn {
+      background: transparent;
+      border: none;
+      color: var(--text);
+      padding: 4px 0;
+      min-height: 32px;
+      text-align: left;
+      font-weight: 500;
+    }
+    .name-btn:hover { color: #93c5fd; text-decoration: underline; }
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 20;
+    }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      width: 100%;
+      max-width: 760px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-height: 90vh;
+    }
+    textarea#editor-text {
+      min-height: 340px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.875rem;
+      line-height: 1.5;
+      resize: vertical;
+    }
+    .empty-state {
+      padding: 32px 16px;
+      text-align: center;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <form id="auth-card" class="card">
+    <h1>Phone File Manager</h1>
+    <p>Enter the active 6-digit Session PIN shown on the phone.</p>
+    <input id="pin-input" type="text" inputmode="numeric" maxlength="6" placeholder="000000" required />
+    <button type="submit">Unlock Files</button>
+    <div id="auth-error" class="error" aria-live="polite"></div>
+  </form>
+
+  <div id="app">
+    <div class="topbar">
+      <div class="breadcrumbs" id="breadcrumbs"></div>
+      <div class="btn-group">
+        <button id="up-btn" type="button" class="secondary">Up</button>
+        <button id="refresh-btn" type="button" class="secondary">Refresh</button>
+        <button id="lock-btn" type="button" class="danger">Lock</button>
+      </div>
+    </div>
+
+    <div class="actions-bar">
+      <div class="btn-group">
+        <button id="mkdir-btn" type="button" class="secondary">New Folder</button>
+        <button id="newfile-btn" type="button" class="secondary">New File</button>
+        <button id="upload-btn" type="button">Upload File</button>
+        <input id="upload-input" type="file" multiple hidden />
+      </div>
+      <span id="status-msg" class="status" aria-live="polite">Ready</span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th class="num">Size</th>
+            <th class="num">Modified</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="file-rows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="editor-backdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editor-title">
+    <div class="modal">
+      <h2 id="editor-title">Edit File</h2>
+      <input id="editor-path" type="text" placeholder="path/to/file.txt" />
+      <textarea id="editor-text" spellcheck="false"></textarea>
+      <div class="btn-group" style="justify-content: flex-end;">
+        <button id="editor-cancel" type="button" class="secondary">Cancel</button>
+        <button id="editor-save" type="button">Save File</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const authCard = document.getElementById("auth-card");
+    const pinInput = document.getElementById("pin-input");
+    const authError = document.getElementById("auth-error");
+    const app = document.getElementById("app");
+    const breadcrumbs = document.getElementById("breadcrumbs");
+    const fileRows = document.getElementById("file-rows");
+    const statusMsg = document.getElementById("status-msg");
+    const upBtn = document.getElementById("up-btn");
+    const refreshBtn = document.getElementById("refresh-btn");
+    const lockBtn = document.getElementById("lock-btn");
+    const mkdirBtn = document.getElementById("mkdir-btn");
+    const newfileBtn = document.getElementById("newfile-btn");
+    const uploadBtn = document.getElementById("upload-btn");
+    const uploadInput = document.getElementById("upload-input");
+
+    const editorBackdrop = document.getElementById("editor-backdrop");
+    const editorTitle = document.getElementById("editor-title");
+    const editorPath = document.getElementById("editor-path");
+    const editorText = document.getElementById("editor-text");
+    const editorCancel = document.getElementById("editor-cancel");
+    const editorSave = document.getElementById("editor-save");
+
+    let sessionPin = "";
+    let currentPath = "";
+
+    function apiFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      headers.set("X-Session-Pin", sessionPin);
+      return fetch(url, { ...options, headers });
+    }
+
+    function formatSize(bytes, isDir) {
+      if (isDir) return "Folder";
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+
+    function formatTime(ms) {
+      if (!ms) return "-";
+      return new Date(ms).toLocaleString();
+    }
+
+    function joinPath(base, name) {
+      return base ? `${base}/${name}` : name;
+    }
+
+    function renderBreadcrumbs() {
+      breadcrumbs.innerHTML = "";
+      const rootBtn = document.createElement("button");
+      rootBtn.type = "button";
+      rootBtn.textContent = "Storage Root";
+      rootBtn.onclick = () => loadDir("");
+      breadcrumbs.appendChild(rootBtn);
+
+      if (!currentPath) return;
+      const parts = currentPath.split("/").filter(Boolean);
+      let acc = "";
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        const target = acc;
+        const sep = document.createElement("span");
+        sep.textContent = "/";
+        breadcrumbs.appendChild(sep);
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = part;
+        btn.onclick = () => loadDir(target);
+        breadcrumbs.appendChild(btn);
+      }
+    }
+
+    async function loadDir(path) {
+      statusMsg.textContent = "Loading...";
+      try {
+        const res = await apiFetch(`/api/list?path=${encodeURIComponent(path)}`);
+        if (res.status === 401) {
+          lockSession("Session PIN expired or invalid.");
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          statusMsg.textContent = data.error || `Error ${res.status}`;
+          return;
+        }
+        currentPath = data.path || "";
+        renderBreadcrumbs();
+        upBtn.disabled = !currentPath;
+        renderEntries(data.entries || []);
+        statusMsg.textContent = `${(data.entries || []).length} item(s)`;
+      } catch (err) {
+        statusMsg.textContent = `Request failed: ${err.message}`;
+      }
+    }
+
+    function renderEntries(entries) {
+      fileRows.innerHTML = "";
+      if (entries.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "empty-state";
+        td.textContent = "This folder is empty.";
+        tr.appendChild(td);
+        fileRows.appendChild(tr);
+        return;
+      }
+
+      for (const entry of entries) {
+        const tr = document.createElement("tr");
+
+        const tdName = document.createElement("td");
+        const nameBtn = document.createElement("button");
+        nameBtn.type = "button";
+        nameBtn.className = "name-btn";
+        nameBtn.textContent = entry.isDir ? `📁 ${entry.name}` : `📄 ${entry.name}`;
+        nameBtn.onclick = () => {
+          if (entry.isDir) loadDir(entry.path);
+          else openEditor(entry.path);
+        };
+        tdName.appendChild(nameBtn);
+
+        const tdSize = document.createElement("td");
+        tdSize.className = "num";
+        tdSize.textContent = formatSize(entry.size, entry.isDir);
+
+        const tdMod = document.createElement("td");
+        tdMod.className = "num";
+        tdMod.textContent = formatTime(entry.modifiedMs);
+
+        const tdActions = document.createElement("td");
+        const group = document.createElement("div");
+        group.className = "row-actions";
+
+        if (!entry.isDir) {
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "secondary";
+          editBtn.textContent = "Edit";
+          editBtn.onclick = () => openEditor(entry.path);
+          group.appendChild(editBtn);
+
+          const dlBtn = document.createElement("button");
+          dlBtn.type = "button";
+          dlBtn.className = "secondary";
+          dlBtn.textContent = "Download";
+          dlBtn.onclick = () => downloadFile(entry.path, entry.name);
+          group.appendChild(dlBtn);
+        }
+
+        const renameBtn = document.createElement("button");
+        renameBtn.type = "button";
+        renameBtn.className = "secondary";
+        renameBtn.textContent = "Rename";
+        renameBtn.onclick = () => renameEntry(entry);
+        group.appendChild(renameBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "danger";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = () => deleteEntry(entry);
+        group.appendChild(delBtn);
+
+        tdActions.appendChild(group);
+        tr.append(tdName, tdSize, tdMod, tdActions);
+        fileRows.appendChild(tr);
+      }
+    }
+
+    async function openEditor(filePath, isNew = false) {
+      editorTitle.textContent = isNew ? "New File" : "Edit File";
+      editorPath.value = filePath;
+      editorPath.readOnly = !isNew;
+      if (isNew) {
+        editorText.value = "";
+        editorBackdrop.style.display = "flex";
+        editorPath.focus();
+        return;
+      }
+
+      statusMsg.textContent = `Reading ${filePath}...`;
+      const res = await apiFetch(`/api/read?path=${encodeURIComponent(filePath)}`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        statusMsg.textContent = err.error || `Cannot read (${res.status})`;
+        return;
+      }
+      const text = await res.text();
+      editorText.value = text;
+      editorBackdrop.style.display = "flex";
+      editorText.focus();
+      statusMsg.textContent = `Editing ${filePath}`;
+    }
+
+    async function downloadFile(filePath, fileName) {
+      statusMsg.textContent = `Downloading ${fileName}...`;
+      const res = await apiFetch(`/api/read?path=${encodeURIComponent(filePath)}`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        statusMsg.textContent = err.error || `Download failed (${res.status})`;
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(objUrl);
+      statusMsg.textContent = `Downloaded ${fileName}`;
+    }
+
+    async function renameEntry(entry) {
+      const nextName = prompt("Enter new name (or relative path):", entry.name);
+      if (!nextName || nextName.trim() === entry.name) return;
+      const cleanName = nextName.trim();
+      const toPath = cleanName.includes("/") ? cleanName : joinPath(currentPath, cleanName);
+      const res = await apiFetch("/api/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from: entry.path, to: toPath })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        statusMsg.textContent = data.error || `Rename failed (${res.status})`;
+        return;
+      }
+      statusMsg.textContent = `Renamed to ${data.to}`;
+      loadDir(currentPath);
+    }
+
+    async function deleteEntry(entry) {
+      const label = entry.isDir ? `folder "${entry.name}" and ALL its contents` : `file "${entry.name}"`;
+      if (!confirm(`Delete ${label}?`)) return;
+      const res = await apiFetch(`/api/delete?path=${encodeURIComponent(entry.path)}`, {
+        method: "DELETE"
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        statusMsg.textContent = data.error || `Delete failed (${res.status})`;
+        return;
+      }
+      statusMsg.textContent = `Deleted ${entry.name}`;
+      loadDir(currentPath);
+    }
+
+    function lockSession(message = "") {
+      sessionPin = "";
+      authCard.style.display = "flex";
+      app.style.display = "none";
+      authError.textContent = message;
+    }
+
+    authCard.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      authError.textContent = "";
+      const pin = pinInput.value.trim();
+      if (!pin) return;
+      sessionPin = pin;
+      try {
+        const res = await apiFetch("/api/auth", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          sessionPin = "";
+          authError.textContent = data.error || "Invalid PIN or session offline.";
+          return;
+        }
+        authCard.style.display = "none";
+        app.style.display = "flex";
+        loadDir("");
+      } catch (err) {
+        sessionPin = "";
+        authError.textContent = `Cannot connect: ${err.message}`;
+      }
+    });
+
+    upBtn.onclick = () => {
+      if (!currentPath) return;
+      const parts = currentPath.split("/").filter(Boolean);
+      parts.pop();
+      loadDir(parts.join("/"));
+    };
+
+    refreshBtn.onclick = () => loadDir(currentPath);
+    lockBtn.onclick = () => lockSession();
+
+    mkdirBtn.onclick = async () => {
+      const name = prompt("New folder name:");
+      if (!name || !name.trim()) return;
+      const res = await apiFetch(`/api/mkdir?path=${encodeURIComponent(joinPath(currentPath, name.trim()))}`, {
+        method: "POST"
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        statusMsg.textContent = data.error || `Create folder failed (${res.status})`;
+        return;
+      }
+      statusMsg.textContent = `Created folder ${data.path}`;
+      loadDir(currentPath);
+    };
+
+    newfileBtn.onclick = () => {
+      openEditor(joinPath(currentPath, "note.txt"), true);
+    };
+
+    uploadBtn.onclick = () => uploadInput.click();
+    uploadInput.onchange = async () => {
+      const files = Array.from(uploadInput.files || []);
+      for (const file of files) {
+        const target = joinPath(currentPath, file.name);
+        statusMsg.textContent = `Uploading ${file.name}...`;
+        const res = await apiFetch(`/api/write?path=${encodeURIComponent(target)}`, {
+          method: "POST",
+          body: file
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          statusMsg.textContent = data.error || `Upload failed (${res.status})`;
+          uploadInput.value = "";
+          return;
+        }
+      }
+      uploadInput.value = "";
+      statusMsg.textContent = `Uploaded ${files.length} file(s)`;
+      loadDir(currentPath);
+    };
+
+    editorCancel.onclick = () => {
+      editorBackdrop.style.display = "none";
+    };
+
+    editorSave.onclick = async () => {
+      const target = editorPath.value.trim();
+      if (!target) return;
+      statusMsg.textContent = `Saving ${target}...`;
+      const res = await apiFetch(`/api/write?path=${encodeURIComponent(target)}`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: editorText.value
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        statusMsg.textContent = data.error || `Save failed (${res.status})`;
+        return;
+      }
+      editorBackdrop.style.display = "none";
+      statusMsg.textContent = `Saved ${data.path} (${data.size} bytes)`;
+      loadDir(currentPath);
+    };
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && editorBackdrop.style.display === "flex") {
+        editorBackdrop.style.display = "none";
+      }
+    });
+  </script>
+</body>
+</html>

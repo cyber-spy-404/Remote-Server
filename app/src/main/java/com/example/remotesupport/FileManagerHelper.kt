@@ -1,0 +1,278 @@
+package com.example.remotesupport
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
+import android.util.Base64
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+data class FileOpResult(
+    val statusCode: Int,
+    val jsonBody: String? = null,
+    val bytes: ByteArray? = null,
+    val file: File? = null,
+    val fileName: String? = null
+)
+
+object FileManagerHelper {
+
+    private const val MAX_RELAY_READ_BYTES = 10 * 1024 * 1024 // 10 MB
+
+    fun hasStoragePermission(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun storageRoot(): File = Environment.getExternalStorageDirectory().canonicalFile
+
+    private fun resolveSafePath(rawPath: String?): File {
+        val root = storageRoot()
+        val rel = (rawPath ?: "").trim().replace('\\', '/')
+        if (rel.contains('\u0000')) {
+            throw SecurityException("Invalid path")
+        }
+        val clean = rel.trimStart('/')
+        val candidate = if (clean.isEmpty()) root else File(root, clean).canonicalFile
+        val rootPath = root.path
+        if (candidate != root && !candidate.path.startsWith(rootPath + File.separator)) {
+            throw SecurityException("Path outside storage root is forbidden")
+        }
+        return candidate
+    }
+
+    private fun relativeOf(file: File, root: File): String {
+        if (file == root) return ""
+        return file.path.removePrefix(root.path).trimStart(File.separatorChar).replace(File.separatorChar, '/')
+    }
+
+    private fun errorJson(message: String): String =
+        JSONObject().put("ok", false).put("error", message).toString()
+
+    fun list(rawPath: String?): FileOpResult {
+        return try {
+            val root = storageRoot()
+            val dir = resolveSafePath(rawPath)
+            if (!dir.exists()) {
+                return FileOpResult(404, errorJson("Directory not found"))
+            }
+            if (!dir.isDirectory) {
+                return FileOpResult(400, errorJson("Path is not a directory"))
+            }
+            val children = dir.listFiles()
+                ?: return FileOpResult(403, errorJson("Cannot list directory (grant All Files Access on phone)"))
+
+            val sorted = children.sortedWith(
+                compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() }
+            )
+            val entries = JSONArray()
+            for (child in sorted) {
+                entries.put(
+                    JSONObject()
+                        .put("name", child.name)
+                        .put("path", relativeOf(child, root))
+                        .put("isDir", child.isDirectory)
+                        .put("size", if (child.isFile) child.length() else 0L)
+                        .put("modifiedMs", child.lastModified())
+                )
+            }
+            val body = JSONObject()
+                .put("ok", true)
+                .put("path", relativeOf(dir, root))
+                .put("entries", entries)
+                .toString()
+            FileOpResult(200, jsonBody = body)
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Failed to list directory"))
+        }
+    }
+
+    fun read(rawPath: String?, forRelay: Boolean = false): FileOpResult {
+        return try {
+            val target = resolveSafePath(rawPath)
+            if (!target.exists() || !target.isFile) {
+                return FileOpResult(404, errorJson("File not found"))
+            }
+            if (!target.canRead()) {
+                return FileOpResult(403, errorJson("File is not readable"))
+            }
+            if (forRelay) {
+                if (target.length() > MAX_RELAY_READ_BYTES) {
+                    return FileOpResult(413, errorJson("File exceeds 10 MB relay limit; use direct LAN port 8081 for larger files"))
+                }
+                return FileOpResult(200, bytes = target.readBytes(), fileName = target.name)
+            }
+            FileOpResult(200, file = target, fileName = target.name)
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Failed to read file"))
+        }
+    }
+
+    fun write(rawPath: String?, contentBytes: ByteArray): FileOpResult {
+        return try {
+            val root = storageRoot()
+            val target = resolveSafePath(rawPath)
+            if (target == root) {
+                return FileOpResult(403, errorJson("Cannot overwrite storage root"))
+            }
+            if (target.isDirectory) {
+                return FileOpResult(400, errorJson("Target path is a directory"))
+            }
+            target.parentFile?.let { parent ->
+                if (!parent.exists() && !parent.mkdirs()) {
+                    return FileOpResult(500, errorJson("Failed to create parent directory"))
+                }
+            }
+            target.writeBytes(contentBytes)
+            val body = JSONObject()
+                .put("ok", true)
+                .put("path", relativeOf(target, root))
+                .put("size", target.length())
+                .toString()
+            FileOpResult(200, jsonBody = body)
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Failed to write file"))
+        }
+    }
+
+    fun mkdir(rawPath: String?): FileOpResult {
+        return try {
+            val root = storageRoot()
+            val target = resolveSafePath(rawPath)
+            if (target == root) {
+                return FileOpResult(400, errorJson("Root already exists"))
+            }
+            if (target.exists()) {
+                return if (target.isDirectory) {
+                    FileOpResult(200, JSONObject().put("ok", true).put("path", relativeOf(target, root)).toString())
+                } else {
+                    FileOpResult(409, errorJson("A file with that name already exists"))
+                }
+            }
+            if (!target.mkdirs()) {
+                return FileOpResult(500, errorJson("Failed to create folder"))
+            }
+            FileOpResult(200, JSONObject().put("ok", true).put("path", relativeOf(target, root)).toString())
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Failed to create folder"))
+        }
+    }
+
+    fun rename(rawFrom: String?, rawTo: String?): FileOpResult {
+        return try {
+            val root = storageRoot()
+            val src = resolveSafePath(rawFrom)
+            val dst = resolveSafePath(rawTo)
+            if (src == root || dst == root) {
+                return FileOpResult(403, errorJson("Cannot rename storage root"))
+            }
+            if (!src.exists()) {
+                return FileOpResult(404, errorJson("Source does not exist"))
+            }
+            if (dst.exists()) {
+                return FileOpResult(409, errorJson("Destination already exists"))
+            }
+            dst.parentFile?.let { parent ->
+                if (!parent.exists() && !parent.mkdirs()) {
+                    return FileOpResult(500, errorJson("Failed to create destination folder"))
+                }
+            }
+            if (!src.renameTo(dst)) {
+                return FileOpResult(500, errorJson("Rename failed"))
+            }
+            val body = JSONObject()
+                .put("ok", true)
+                .put("from", relativeOf(src, root))
+                .put("to", relativeOf(dst, root))
+                .toString()
+            FileOpResult(200, jsonBody = body)
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Rename failed"))
+        }
+    }
+
+    fun delete(rawPath: String?): FileOpResult {
+        return try {
+            val root = storageRoot()
+            val target = resolveSafePath(rawPath)
+            if (target == root) {
+                return FileOpResult(403, errorJson("Cannot delete storage root"))
+            }
+            if (!target.exists()) {
+                return FileOpResult(404, errorJson("Target not found"))
+            }
+            if (!target.deleteRecursively()) {
+                return FileOpResult(500, errorJson("Delete failed"))
+            }
+            val body = JSONObject()
+                .put("ok", true)
+                .put("path", relativeOf(target, root))
+                .toString()
+            FileOpResult(200, jsonBody = body)
+        } catch (e: SecurityException) {
+            FileOpResult(403, errorJson(e.message ?: "Forbidden"))
+        } catch (e: Exception) {
+            FileOpResult(500, errorJson(e.message ?: "Delete failed"))
+        }
+    }
+
+    fun handleRelayRpc(req: JSONObject, filesEnabled: Boolean): String {
+        val id = req.optString("id", "")
+        if (!filesEnabled) {
+            return JSONObject()
+                .put("type", "fs_res")
+                .put("id", id)
+                .put("status", 403)
+                .put("bodyJson", errorJson("Remote file access is disabled on the phone"))
+                .toString()
+        }
+
+        val op = req.optString("op", "")
+        val result = when (op) {
+            "list" -> list(req.optString("path", ""))
+            "read" -> read(req.optString("path", ""), forRelay = true)
+            "write" -> {
+                val b64 = req.optString("dataBase64", "")
+                val bytes = if (b64.isNotEmpty()) {
+                    Base64.decode(b64, Base64.DEFAULT)
+                } else {
+                    req.optString("text", "").toByteArray(Charsets.UTF_8)
+                }
+                write(req.optString("path", ""), bytes)
+            }
+            "mkdir" -> mkdir(req.optString("path", ""))
+            "rename" -> rename(req.optString("from", ""), req.optString("to", ""))
+            "delete" -> delete(req.optString("path", ""))
+            else -> FileOpResult(400, errorJson("Unknown file operation"))
+        }
+
+        val res = JSONObject()
+            .put("type", "fs_res")
+            .put("id", id)
+            .put("status", result.statusCode)
+        result.jsonBody?.let { res.put("bodyJson", it) }
+        result.bytes?.let { res.put("dataBase64", Base64.encodeToString(it, Base64.NO_WRAP)) }
+        result.fileName?.let { res.put("fileName", it) }
+        return res.toString()
+    }
+}
