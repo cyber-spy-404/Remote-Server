@@ -227,6 +227,7 @@
 
     const params = new URLSearchParams(location.search);
     let selectedDeviceId = (params.get("device") || "").trim();
+    let attachedDeviceId = "";
     let pendingAutoCamera = (params.get("camera") || "").trim().toLowerCase();
     if (!["back", "front"].includes(pendingAutoCamera)) {
       pendingAutoCamera = "";
@@ -312,13 +313,21 @@
       }
 
       deviceSelect.disabled = false;
-      const hasMatch = selectedDeviceId && list.some(
-        (d) => d.id === selectedDeviceId || d.name.toLowerCase() === selectedDeviceId.toLowerCase()
-      );
-      if (!selectedDeviceId && list.length === 1) {
+      const matchedDev = selectedDeviceId
+        ? list.find((d) => d.id === selectedDeviceId || d.name.toLowerCase() === selectedDeviceId.toLowerCase())
+        : null;
+      if (matchedDev) {
+        selectedDeviceId = matchedDev.id;
+        syncUrlDeviceParam(selectedDeviceId);
+        if (attachedDeviceId !== matchedDev.id) {
+          sendControl({ type: "select_device", deviceId: matchedDev.id });
+        }
+      } else if (list.length === 1) {
         selectedDeviceId = list[0].id;
         syncUrlDeviceParam(selectedDeviceId);
-      } else if (!hasMatch && list.length > 1) {
+        resetVisualCanvases();
+        sendControl({ type: "select_device", deviceId: selectedDeviceId });
+      } else if (list.length > 1) {
         const promptOpt = document.createElement("option");
         promptOpt.value = "";
         promptOpt.textContent = `Choose device (${list.length} online)...`;
@@ -507,6 +516,7 @@
 
     function connectStream() {
       clearTimers();
+      attachedDeviceId = "";
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         ws.onclose = null;
         ws.close();
@@ -543,6 +553,7 @@
                 updateDevicesDropdown(msg.devices || []);
               } else if (msg.type === "selected") {
                 selectedDeviceId = msg.deviceId || selectedDeviceId;
+                attachedDeviceId = selectedDeviceId;
                 syncUrlDeviceParam(selectedDeviceId);
                 statusText.textContent = `Connected to ${msg.name || selectedDeviceId}`;
               }
@@ -571,6 +582,7 @@
           } else if (text === "CAPTURE_RESUMED") {
             statusText.textContent = "Screen share resumed";
           } else if (text === "PHONE_OFFLINE") {
+            attachedDeviceId = "";
             statusText.textContent = selectedDeviceId
               ? "Selected device offline — waiting to reconnect..."
               : "Waiting for a device to connect...";
