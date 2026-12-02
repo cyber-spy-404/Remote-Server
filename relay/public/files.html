@@ -87,6 +87,19 @@
       border: 1px solid var(--border);
       border-radius: 12px;
     }
+    .brand-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-logo {
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+      border-radius: 8px;
+    }
     .row-actions, .btn-group {
       display: flex;
       flex-wrap: wrap;
@@ -199,10 +212,24 @@
 <body>
   <div id="app">
     <div class="topbar">
-      <div class="breadcrumbs" id="breadcrumbs"></div>
+      <div class="brand-left">
+        <svg class="brand-logo" viewBox="0 0 64 64" aria-hidden="true">
+          <rect width="64" height="64" rx="14" fill="#0f172a"/>
+          <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="rgba(56,189,248,0.28)" stroke-width="1.5"/>
+          <rect x="15" y="12" width="21" height="40" rx="5" fill="#f8fafc"/>
+          <rect x="17.5" y="16" width="16" height="30" rx="2" fill="#1e293b"/>
+          <rect x="19" y="20" width="13" height="11" rx="2" fill="#2563eb"/>
+          <rect x="19" y="34" width="9" height="4" rx="1.5" fill="#38bdf8"/>
+          <circle cx="38" cy="24" r="4" fill="#38bdf8"/>
+          <circle cx="38" cy="24" r="2" fill="#ffffff"/>
+          <path d="M44 19q5 5 0 10M48 15q8 9 0 18" fill="none" stroke="#38bdf8" stroke-width="2.8" stroke-linecap="round"/>
+        </svg>
+        <div class="breadcrumbs" id="breadcrumbs"></div>
+      </div>
       <div class="btn-group">
         <select id="device-select" aria-label="Select connected device" style="display: none;"></select>
         <button id="screen-btn" type="button" class="secondary">Screen</button>
+        <button id="camera-btn" type="button" class="secondary">Camera</button>
         <button id="up-btn" type="button" class="secondary">Up</button>
         <button id="refresh-btn" type="button" class="secondary">Refresh</button>
       </div>
@@ -253,6 +280,7 @@
     const statusMsg = document.getElementById("status-msg");
     const deviceSelect = document.getElementById("device-select");
     const screenBtn = document.getElementById("screen-btn");
+    const cameraBtn = document.getElementById("camera-btn");
     const upBtn = document.getElementById("up-btn");
     const refreshBtn = document.getElementById("refresh-btn");
     const mkdirBtn = document.getElementById("mkdir-btn");
@@ -616,14 +644,21 @@
       loadDir(currentPath);
     }
 
-    screenBtn.onclick = () => {
+    function openRemoteViewer(cameraMode = "") {
       if (location.port === "8081") {
-        location.href = `${location.protocol}//${location.hostname}:8080/`;
+        const suffix = cameraMode ? `?camera=${encodeURIComponent(cameraMode)}` : "";
+        location.href = `${location.protocol}//${location.hostname}:8080/${suffix}`;
       } else {
-        const q = selectedDeviceId ? `?device=${encodeURIComponent(selectedDeviceId)}` : "";
-        location.href = `/${q}`;
+        const p = new URLSearchParams();
+        if (selectedDeviceId) p.set("device", selectedDeviceId);
+        if (cameraMode) p.set("camera", cameraMode);
+        const q = p.toString();
+        location.href = q ? `/?${q}` : "/";
       }
-    };
+    }
+
+    screenBtn.onclick = () => openRemoteViewer();
+    cameraBtn.onclick = () => openRemoteViewer("back");
 
     deviceSelect.onchange = () => {
       selectedDeviceId = deviceSelect.value;

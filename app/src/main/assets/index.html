@@ -228,6 +228,7 @@
     const params = new URLSearchParams(location.search);
     let selectedDeviceId = (params.get("device") || "").trim();
     let attachedDeviceId = "";
+    let attachSyncTimer = null;
     let pendingAutoCamera = (params.get("camera") || "").trim().toLowerCase();
     if (!["back", "front"].includes(pendingAutoCamera)) {
       pendingAutoCamera = "";
@@ -285,6 +286,10 @@
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
       }
+      if (attachSyncTimer) {
+        clearTimeout(attachSyncTimer);
+        attachSyncTimer = null;
+      }
     }
 
     function resetVisualCanvases() {
@@ -316,17 +321,33 @@
       const matchedDev = selectedDeviceId
         ? list.find((d) => d.id === selectedDeviceId || d.name.toLowerCase() === selectedDeviceId.toLowerCase())
         : null;
+      if (attachSyncTimer) {
+        clearTimeout(attachSyncTimer);
+        attachSyncTimer = null;
+      }
       if (matchedDev) {
         selectedDeviceId = matchedDev.id;
         syncUrlDeviceParam(selectedDeviceId);
         if (attachedDeviceId !== matchedDev.id) {
-          sendControl({ type: "select_device", deviceId: matchedDev.id });
+          const wantedId = matchedDev.id;
+          attachSyncTimer = setTimeout(() => {
+            attachSyncTimer = null;
+            if (attachedDeviceId !== wantedId) {
+              sendControl({ type: "select_device", deviceId: wantedId });
+            }
+          }, 150);
         }
       } else if (list.length === 1) {
-        selectedDeviceId = list[0].id;
-        syncUrlDeviceParam(selectedDeviceId);
+        const singleId = list[0].id;
+        selectedDeviceId = singleId;
+        syncUrlDeviceParam(singleId);
         resetVisualCanvases();
-        sendControl({ type: "select_device", deviceId: selectedDeviceId });
+        attachSyncTimer = setTimeout(() => {
+          attachSyncTimer = null;
+          if (attachedDeviceId !== singleId) {
+            sendControl({ type: "select_device", deviceId: singleId });
+          }
+        }, 150);
       } else if (list.length > 1) {
         const promptOpt = document.createElement("option");
         promptOpt.value = "";
@@ -554,6 +575,10 @@
               } else if (msg.type === "selected") {
                 selectedDeviceId = msg.deviceId || selectedDeviceId;
                 attachedDeviceId = selectedDeviceId;
+                if (attachSyncTimer) {
+                  clearTimeout(attachSyncTimer);
+                  attachSyncTimer = null;
+                }
                 syncUrlDeviceParam(selectedDeviceId);
                 statusText.textContent = `Connected to ${msg.name || selectedDeviceId}`;
               }
