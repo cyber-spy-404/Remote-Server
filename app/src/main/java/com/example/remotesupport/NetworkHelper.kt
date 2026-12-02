@@ -1,6 +1,8 @@
 package com.example.remotesupport
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -9,13 +11,64 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URI
 import java.net.URL
+import java.util.UUID
 
 object NetworkHelper {
 
     private const val PREFS_NAME = "remote_support_prefs"
     private const val KEY_DISCORD_WEBHOOK = "discord_webhook_url"
     private const val KEY_RELAY_URL = "relay_url"
+    private const val KEY_DEVICE_ID = "device_uid"
+    private const val KEY_DEVICE_NAME = "device_name"
     private const val FALLBACK_RELAY_URL = "https://remote-support-relay.onrender.com"
+
+    fun getOrCreateDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_ID, null)?.trim()
+        if (!existing.isNullOrEmpty()) return existing
+
+        val androidId = try {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        } catch (_: Exception) {
+            null
+        }?.trim().orEmpty()
+
+        val generated = if (androidId.length >= 6 && androidId != "9774d56d682e549c") {
+            "dev-${androidId.take(12).lowercase()}"
+        } else {
+            "dev-${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        }
+        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+        return generated
+    }
+
+    fun getDefaultDeviceName(context: Context): String {
+        val suffix = getOrCreateDeviceId(context).takeLast(4)
+        val rawModel = (Build.MODEL ?: "Android").trim()
+        val cleanModel = rawModel
+            .replace(Regex("[^A-Za-z0-9_-]+"), "-")
+            .trim('-')
+            .ifEmpty { "Android" }
+            .take(24)
+        return "$cleanModel-$suffix"
+    }
+
+    fun getSavedDeviceName(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_DEVICE_NAME, null)?.trim()
+        if (!saved.isNullOrEmpty()) return saved
+        val generated = getDefaultDeviceName(context)
+        prefs.edit().putString(KEY_DEVICE_NAME, generated).apply()
+        return generated
+    }
+
+    fun saveDeviceName(context: Context, name: String): String {
+        val clean = name.trim().replace(Regex("\\s+"), " ").take(48)
+        val finalName = if (clean.isEmpty()) getDefaultDeviceName(context) else clean
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_DEVICE_NAME, finalName).apply()
+        return finalName
+    }
 
     fun getDefaultRelayUrl(): String =
         BuildConfig.DEFAULT_RELAY_URL.trim().trimEnd('/').ifEmpty { FALLBACK_RELAY_URL }

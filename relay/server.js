@@ -17,11 +17,9 @@ const FILES_HTML_PATH = fs.existsSync(path.join(PUBLIC_DIR, "files.html"))
 const MAX_VIEWER_BUFFER_BYTES = 2 * 1024 * 1024;
 const MAX_BODY_BYTES = 25 * 1024 * 1024;
 
-let phoneSocket = null;
-let phonePaused = false;
-let phoneTouch = false;
-let latestFrame = null;
-const viewers = new Set();
+// deviceId -> { id, rawName, name, socket, paused, touch, cameraMode, audioInMode, latestFrame, latestCameraFrame, viewers, connectedAt }
+const devices = new Map();
+const allViewers = new Set();
 const pendingFsCalls = new Map();
 
 function safeSendText(ws, text) {
@@ -30,18 +28,83 @@ function safeSendText(ws, text) {
   }
 }
 
-function broadcastToViewersText(text) {
-  for (const viewer of viewers) {
+function broadcastToDeviceViewersText(device, text) {
+  if (!device) return;
+  for (const viewer of device.viewers) {
     safeSendText(viewer, text);
   }
 }
 
-function broadcastToViewersBinary(data) {
-  for (const viewer of viewers) {
+function broadcastToDeviceViewersBinary(device, data) {
+  if (!device) return;
+  for (const viewer of device.viewers) {
     if (viewer.readyState !== WebSocket.OPEN) continue;
     if (viewer.bufferedAmount > MAX_VIEWER_BUFFER_BYTES) continue;
     viewer.send(data, { binary: true });
   }
+}
+
+function getDeviceSummaries() {
+  return [...devices.values()]
+    .filter((d) => d.socket && d.socket.readyState === WebSocket.OPEN)
+    .map((d) => ({
+      id: d.id,
+      name: d.name,
+      paused: d.paused,
+      touch: d.touch,
+      cameraMode: d.cameraMode,
+      audioInMode: d.audioInMode,
+      viewers: d.viewers.size,
+      connectedAt: d.connectedAt,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function broadcastDevicesList() {
+  const payload = JSON.stringify({
+    type: "devices",
+    devices: getDeviceSummaries(),
+  });
+  for (const viewer of allViewers) {
+    safeSendText(viewer, payload);
+  }
+}
+
+function ensureUniqueDeviceName(deviceId, rawName) {
+  const base =
+    String(rawName || "Android Device")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 48) || "Android Device";
+  const taken = new Set();
+  for (const d of devices.values()) {
+    if (d.id !== deviceId && d.socket && d.socket.readyState === WebSocket.OPEN) {
+      taken.add(d.name.toLowerCase());
+    }
+  }
+  if (!taken.has(base.toLowerCase())) {
+    return base;
+  }
+  let idx = 2;
+  while (taken.has(`${base} (${idx})`.toLowerCase())) {
+    idx += 1;
+  }
+  return `${base} (${idx})`;
+}
+
+function findDeviceByKey(key) {
+  if (!key) return null;
+  const direct = devices.get(key);
+  if (direct && direct.socket && direct.socket.readyState === WebSocket.OPEN) {
+    return direct;
+  }
+  const lower = String(key).trim().toLowerCase();
+  for (const d of devices.values()) {
+    if (d.socket && d.socket.readyState === WebSocket.OPEN && d.name.toLowerCase() === lower) {
+      return d;
+    }
+  }
+  return null;
 }
 
 function sendJson(res, status, obj) {
@@ -67,10 +130,10 @@ function readRawBody(req, limitBytes = MAX_BODY_BYTES) {
   });
 }
 
-function callPhoneFs(payload) {
+function callDeviceFs(device, payload) {
   return new Promise((resolve, reject) => {
-    if (!phoneSocket || phoneSocket.readyState !== WebSocket.OPEN) {
-      reject(new Error("Phone is not connected to relay"));
+    if (!device || !device.socket || device.socket.readyState !== WebSocket.OPEN) {
+      reject(new Error("Selected device is not connected to relay"));
       return;
     }
     const id = crypto.randomUUID();
@@ -79,28 +142,72 @@ function callPhoneFs(payload) {
       pendingFsCalls.delete(id);
       reject(new Error("Phone file request timed out"));
     }, timeoutMs);
-    pendingFsCalls.set(id, { resolve, reject, timer });
-    safeSendText(phoneSocket, JSON.stringify({ type: "fs_req", id, ...payload }));
+    pendingFsCalls.set(id, { deviceId: device.id, resolve, reject, timer });
+    safeSendText(device.socket, JSON.stringify({ type: "fs_req", id, ...payload }));
   });
 }
 
-function rejectPendingFsCalls(reason) {
+function rejectPendingFsCallsForDevice(deviceId, reason) {
   for (const [id, entry] of pendingFsCalls.entries()) {
-    clearTimeout(entry.timer);
-    entry.reject(new Error(reason));
-    pendingFsCalls.delete(id);
+    if (entry.deviceId === deviceId) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      pendingFsCalls.delete(id);
+    }
   }
+}
+
+function resolveTargetDeviceForApi(parsedUrl, req) {
+  const key = String(
+    parsedUrl.searchParams.get("device") || req.headers["x-device-id"] || ""
+  ).trim();
+  const online = getDeviceSummaries();
+  if (key) {
+    const matched = findDeviceByKey(key);
+    if (!matched) {
+      return {
+        errorStatus: 404,
+        errorBody: { ok: false, error: `Device "${key}" is offline`, devices: online },
+      };
+    }
+    return { device: matched };
+  }
+  if (online.length === 0) {
+    return {
+      errorStatus: 503,
+      errorBody: { ok: false, error: "Phone is not connected to relay", devices: [] },
+    };
+  }
+  if (online.length === 1) {
+    return { device: devices.get(online[0].id) };
+  }
+  return {
+    errorStatus: 400,
+    errorBody: {
+      ok: false,
+      error: "Multiple devices connected — select a device first",
+      devices: online,
+    },
+  };
 }
 
 async function handleFileApi(req, res, parsedUrl) {
   const urlPath = parsedUrl.pathname;
-  if (!phoneSocket || phoneSocket.readyState !== WebSocket.OPEN) {
-    sendJson(res, 503, { ok: false, error: "Phone is not connected to relay" });
+
+  if (req.method === "GET" && urlPath === "/api/devices") {
+    sendJson(res, 200, { ok: true, devices: getDeviceSummaries() });
     return;
   }
 
+  const resolved = resolveTargetDeviceForApi(parsedUrl, req);
+  if (!resolved.device) {
+    sendJson(res, resolved.errorStatus, resolved.errorBody);
+    return;
+  }
+  const targetDevice = resolved.device;
+
   if (req.method === "POST" && urlPath === "/api/auth") {
-    sendJson(res, 200, { ok: true });
+    sendJson(res, 200, { ok: true, deviceId: targetDevice.id, name: targetDevice.name });
     return;
   }
 
@@ -138,7 +245,7 @@ async function handleFileApi(req, res, parsedUrl) {
       return;
     }
 
-    const result = await callPhoneFs(rpcPayload);
+    const result = await callDeviceFs(targetDevice, rpcPayload);
     const status = Number(result.status || 200);
     if (result.dataBase64 && status === 200) {
       const bytes = Buffer.from(result.dataBase64, "base64");
@@ -191,10 +298,13 @@ const server = http.createServer((req, res) => {
       res.end();
       return;
     }
+    const online = getDeviceSummaries();
     sendJson(res, 200, {
       ok: true,
-      phoneConnected: Boolean(phoneSocket && phoneSocket.readyState === WebSocket.OPEN),
-      viewers: viewers.size,
+      phoneConnected: online.length > 0,
+      deviceCount: online.length,
+      devices: online,
+      viewers: allViewers.size,
     });
     return;
   }
@@ -211,7 +321,8 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ noServer: true, maxPayload: 40 * 1024 * 1024 });
 
 server.on("upgrade", (request, socket, head) => {
-  const urlPath = (request.url || "/").split("?")[0];
+  const parsedUrl = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+  const urlPath = parsedUrl.pathname;
   if (urlPath !== "/phone" && urlPath !== "/stream") {
     socket.destroy();
     return;
@@ -225,43 +336,143 @@ server.on("upgrade", (request, socket, head) => {
     if (urlPath === "/phone") {
       handlePhoneConnection(ws);
     } else {
-      handleViewerConnection(ws);
+      const requestedDevice = (parsedUrl.searchParams.get("device") || "").trim() || null;
+      handleViewerConnection(ws, requestedDevice);
     }
   });
 });
 
-function handlePhoneConnection(ws) {
-  if (phoneSocket && phoneSocket !== ws && phoneSocket.readyState === WebSocket.OPEN) {
-    phoneSocket.close(1000, "Replaced by newer phone connection");
+function detachViewerFromDevice(ws) {
+  if (!ws.selectedDeviceId) return;
+  const prev = devices.get(ws.selectedDeviceId);
+  ws.selectedDeviceId = null;
+  if (prev) {
+    prev.viewers.delete(ws);
+    if (prev.viewers.size === 0 && prev.socket && prev.socket.readyState === WebSocket.OPEN) {
+      safeSendText(prev.socket, "NO_VIEWERS");
+    }
   }
-  phoneSocket = ws;
-  let registered = false;
+}
+
+function attachViewerToDevice(ws, device) {
+  if (!device || !device.socket || device.socket.readyState !== WebSocket.OPEN) return;
+  if (ws.selectedDeviceId && ws.selectedDeviceId !== device.id) {
+    detachViewerFromDevice(ws);
+  }
+  ws.selectedDeviceId = device.id;
+  device.viewers.add(ws);
+
+  safeSendText(
+    ws,
+    JSON.stringify({
+      type: "selected",
+      deviceId: device.id,
+      name: device.name,
+    })
+  );
+  safeSendText(ws, "AUTH_OK");
+  if (device.paused) {
+    safeSendText(ws, "CAPTURE_PAUSED");
+  } else {
+    safeSendText(ws, device.touch ? "TOUCH_ON" : "TOUCH_OFF");
+  }
+  safeSendText(ws, `AUDIO_IN:${String(device.audioInMode || "off").toUpperCase()}`);
+  safeSendText(
+    ws,
+    device.cameraMode && device.cameraMode !== "off"
+      ? `CAMERA_ON:${device.cameraMode}`
+      : "CAMERA_OFF"
+  );
+  if (device.latestFrame) {
+    ws.send(device.latestFrame, { binary: true });
+  }
+  if (device.latestCameraFrame && device.cameraMode !== "off") {
+    ws.send(device.latestCameraFrame, { binary: true });
+  }
+  safeSendText(device.socket, "VIEWER_JOINED");
+}
+
+function handlePhoneConnection(ws) {
+  let device = null;
   console.log("[relay] Phone socket connected");
 
   ws.on("message", (data, isBinary) => {
     if (isBinary) {
-      if (!registered) return;
-      latestFrame = data;
-      broadcastToViewersBinary(data);
+      if (!device) return;
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      if (buf.length === 0) return;
+      const tag = buf[0];
+      if (tag === 0x02) {
+        device.latestCameraFrame = buf;
+      } else if (tag !== 0x03) {
+        device.latestFrame = buf;
+      }
+      broadcastToDeviceViewersBinary(device, buf);
       return;
     }
 
     const text = data.toString("utf8").trim();
-    if (!registered) {
+    if (!device) {
       try {
         const msg = JSON.parse(text);
         if (msg.type === "hello") {
-          phonePaused = Boolean(msg.paused);
-          phoneTouch = Boolean(msg.touch);
-          registered = true;
-          console.log(`[relay] Phone registered (paused=${phonePaused}, touch=${phoneTouch})`);
+          const deviceId =
+            String(msg.deviceId || "")
+              .trim()
+              .slice(0, 64) || `dev-${crypto.randomUUID().slice(0, 8)}`;
+          const rawName = String(msg.name || "Android Device").trim() || "Android Device";
+          const assignedName = ensureUniqueDeviceName(deviceId, rawName);
 
-          broadcastToViewersText("AUTH_OK");
-          broadcastToViewersText(phonePaused ? "CAPTURE_PAUSED" : "CAPTURE_RESUMED");
-          if (!phonePaused) {
-            broadcastToViewersText(phoneTouch ? "TOUCH_ON" : "TOUCH_OFF");
+          const existing = devices.get(deviceId);
+          const preservedViewers = existing ? existing.viewers : new Set();
+          if (existing && existing.socket && existing.socket !== ws && existing.socket.readyState === WebSocket.OPEN) {
+            existing.socket.close(1000, "Replaced by newer phone connection");
           }
-          safeSendText(ws, viewers.size > 0 ? "VIEWER_JOINED" : "NO_VIEWERS");
+
+          device = {
+            id: deviceId,
+            rawName,
+            name: assignedName,
+            socket: ws,
+            paused: Boolean(msg.paused),
+            touch: Boolean(msg.touch),
+            cameraMode: "off",
+            audioInMode: "off",
+            latestFrame: existing ? existing.latestFrame : null,
+            latestCameraFrame: null,
+            viewers: preservedViewers,
+            connectedAt: Date.now(),
+          };
+          devices.set(deviceId, device);
+          console.log(
+            `[relay] Registered "${device.name}" (${device.id}, total=${devices.size})`
+          );
+
+          safeSendText(
+            ws,
+            JSON.stringify({
+              type: "registered",
+              deviceId: device.id,
+              name: device.name,
+            })
+          );
+
+          // Notify previously attached viewers + waiting viewers pinned/auto-attaching
+          for (const v of device.viewers) {
+            attachViewerToDevice(v, device);
+          }
+          const onlineCount = getDeviceSummaries().length;
+          for (const v of allViewers) {
+            if (v.selectedDeviceId) continue;
+            if (v.pinnedDeviceId && (v.pinnedDeviceId === device.id || v.pinnedDeviceId.toLowerCase() === device.name.toLowerCase())) {
+              attachViewerToDevice(v, device);
+            } else if (!v.pinnedDeviceId && onlineCount === 1) {
+              attachViewerToDevice(v, device);
+            }
+          }
+
+          safeSendText(ws, device.viewers.size > 0 ? "VIEWER_JOINED" : "NO_VIEWERS");
+          broadcastDevicesList();
         }
       } catch (_err) {
         // Ignore invalid hello
@@ -285,82 +496,143 @@ function handlePhoneConnection(ws) {
     }
 
     if (text === "CAPTURE_PAUSED") {
-      phonePaused = true;
-      broadcastToViewersText(text);
+      device.paused = true;
+      device.cameraMode = "off";
+      device.audioInMode = "off";
+      device.latestCameraFrame = null;
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
     } else if (text === "CAPTURE_RESUMED") {
-      phonePaused = false;
-      broadcastToViewersText(text);
+      device.paused = false;
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
     } else if (text === "TOUCH_ON") {
-      phoneTouch = true;
-      broadcastToViewersText(text);
+      device.touch = true;
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
     } else if (text === "TOUCH_OFF") {
-      phoneTouch = false;
-      broadcastToViewersText(text);
+      device.touch = false;
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
+    } else if (text.startsWith("CAMERA_ON:")) {
+      device.cameraMode = text.slice("CAMERA_ON:".length) || "back";
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
+    } else if (text === "CAMERA_OFF") {
+      device.cameraMode = "off";
+      device.latestCameraFrame = null;
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
+    } else if (text.startsWith("AUDIO_IN:")) {
+      device.audioInMode = text.slice("AUDIO_IN:".length).toLowerCase();
+      broadcastToDeviceViewersText(device, text);
+      broadcastDevicesList();
+    } else {
+      broadcastToDeviceViewersText(device, text);
     }
   });
 
-  ws.on("close", () => {
-    if (phoneSocket === ws) {
-      phoneSocket = null;
-      phonePaused = false;
-      phoneTouch = false;
-      latestFrame = null;
-      rejectPendingFsCalls("Phone disconnected from relay");
-      console.log("[relay] Phone disconnected");
-      broadcastToViewersText("PHONE_OFFLINE");
+  function cleanupPhone() {
+    if (!device) return;
+    const current = devices.get(device.id);
+    if (!current || current.socket !== ws) return;
+    devices.delete(device.id);
+    rejectPendingFsCallsForDevice(device.id, "Phone disconnected from relay");
+    console.log(`[relay] Disconnected "${device.name}" (${device.id}, remaining=${devices.size})`);
+    for (const v of device.viewers) {
+      v.selectedDeviceId = null;
+      safeSendText(v, "PHONE_OFFLINE");
     }
-  });
+    device.viewers.clear();
+    broadcastDevicesList();
+  }
 
-  ws.on("error", () => {
-    if (phoneSocket === ws) {
-      phoneSocket = null;
-      rejectPendingFsCalls("Phone relay socket error");
-    }
-  });
+  ws.on("close", cleanupPhone);
+  ws.on("error", cleanupPhone);
 }
 
-function handleViewerConnection(ws) {
-  viewers.add(ws);
+function handleViewerConnection(ws, requestedDeviceKey) {
+  ws.pinnedDeviceId = requestedDeviceKey;
+  ws.selectedDeviceId = null;
+  allViewers.add(ws);
 
-  if (phoneSocket && phoneSocket.readyState === WebSocket.OPEN) {
-    safeSendText(ws, "AUTH_OK");
-    if (phonePaused) {
-      safeSendText(ws, "CAPTURE_PAUSED");
+  const online = getDeviceSummaries();
+  safeSendText(
+    ws,
+    JSON.stringify({
+      type: "devices",
+      devices: online,
+    })
+  );
+
+  if (requestedDeviceKey) {
+    const matched = findDeviceByKey(requestedDeviceKey);
+    if (matched) {
+      attachViewerToDevice(ws, matched);
+      broadcastDevicesList();
     } else {
-      safeSendText(ws, phoneTouch ? "TOUCH_ON" : "TOUCH_OFF");
+      safeSendText(ws, "PHONE_OFFLINE");
     }
-    if (latestFrame) {
-      ws.send(latestFrame, { binary: true });
-    }
-    safeSendText(phoneSocket, "VIEWER_JOINED");
-  } else {
+  } else if (online.length === 1) {
+    attachViewerToDevice(ws, devices.get(online[0].id));
+    broadcastDevicesList();
+  } else if (online.length === 0) {
     safeSendText(ws, "PHONE_OFFLINE");
+  } else {
+    safeSendText(ws, "SELECT_DEVICE");
   }
 
   ws.on("message", (data, isBinary) => {
-    if (isBinary) return;
-    const text = data.toString("utf8").trim();
-
-    if (text === "HELLO") {
+    if (isBinary) {
+      const target = ws.selectedDeviceId ? devices.get(ws.selectedDeviceId) : null;
+      if (target && target.socket && target.socket.readyState === WebSocket.OPEN) {
+        target.socket.send(data, { binary: true });
+      }
       return;
     }
 
+    const text = data.toString("utf8").trim();
+    if (text === "HELLO") return;
     if (text === "PING") {
       safeSendText(ws, "PONG");
       return;
     }
 
-    if (phoneSocket && phoneSocket.readyState === WebSocket.OPEN) {
-      safeSendText(phoneSocket, text);
+    if (text.startsWith("{")) {
+      try {
+        const msg = JSON.parse(text);
+        if (msg.type === "select_device") {
+          const wanted = String(msg.deviceId || "").trim();
+          ws.pinnedDeviceId = wanted || null;
+          detachViewerFromDevice(ws);
+          const matched = findDeviceByKey(wanted);
+          if (matched) {
+            attachViewerToDevice(ws, matched);
+          } else {
+            safeSendText(ws, "PHONE_OFFLINE");
+          }
+          broadcastDevicesList();
+          return;
+        }
+      } catch (_err) {
+        // Fall through
+      }
+    }
+
+    const target = ws.selectedDeviceId ? devices.get(ws.selectedDeviceId) : null;
+    if (target && target.socket && target.socket.readyState === WebSocket.OPEN) {
+      safeSendText(target.socket, text);
     } else {
       safeSendText(ws, "PHONE_OFFLINE");
     }
   });
 
   function onViewerGone() {
-    viewers.delete(ws);
-    if (viewers.size === 0 && phoneSocket && phoneSocket.readyState === WebSocket.OPEN) {
-      safeSendText(phoneSocket, "NO_VIEWERS");
+    allViewers.delete(ws);
+    const hadDevice = Boolean(ws.selectedDeviceId);
+    detachViewerFromDevice(ws);
+    if (hadDevice) {
+      broadcastDevicesList();
     }
   }
 

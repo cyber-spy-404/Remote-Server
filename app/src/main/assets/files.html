@@ -183,6 +183,17 @@
       align-items: center;
       gap: 10px;
     }
+    select {
+      min-height: 44px;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.875rem;
+      max-width: 240px;
+    }
   </style>
 </head>
 <body>
@@ -190,6 +201,7 @@
     <div class="topbar">
       <div class="breadcrumbs" id="breadcrumbs"></div>
       <div class="btn-group">
+        <select id="device-select" aria-label="Select connected device" style="display: none;"></select>
         <button id="screen-btn" type="button" class="secondary">Screen</button>
         <button id="up-btn" type="button" class="secondary">Up</button>
         <button id="refresh-btn" type="button" class="secondary">Refresh</button>
@@ -239,6 +251,7 @@
     const breadcrumbs = document.getElementById("breadcrumbs");
     const fileRows = document.getElementById("file-rows");
     const statusMsg = document.getElementById("status-msg");
+    const deviceSelect = document.getElementById("device-select");
     const screenBtn = document.getElementById("screen-btn");
     const upBtn = document.getElementById("up-btn");
     const refreshBtn = document.getElementById("refresh-btn");
@@ -257,9 +270,21 @@
     const editorSave = document.getElementById("editor-save");
 
     let currentPath = "";
+    let selectedDeviceId = (new URLSearchParams(location.search).get("device") || "").trim();
+
+    function syncUrlDeviceParam(id) {
+      const nextUrl = new URL(location.href);
+      if (id) nextUrl.searchParams.set("device", id);
+      else nextUrl.searchParams.delete("device");
+      history.replaceState(null, "", nextUrl.toString());
+    }
 
     function apiFetch(url, options = {}) {
-      return fetch(url, options);
+      const targetUrl = new URL(url, location.origin);
+      if (selectedDeviceId) {
+        targetUrl.searchParams.set("device", selectedDeviceId);
+      }
+      return fetch(targetUrl.pathname + targetUrl.search, options);
     }
 
     function formatSize(bytes, isDir) {
@@ -317,12 +342,82 @@
       retryBtn.type = "button";
       retryBtn.className = "secondary";
       retryBtn.textContent = "Retry";
-      retryBtn.onclick = () => loadDir(currentPath);
+      retryBtn.onclick = () => {
+        if (!selectedDeviceId) loadDevices();
+        else loadDir(currentPath);
+      };
       box.appendChild(label);
       box.appendChild(retryBtn);
       td.appendChild(box);
       tr.appendChild(td);
       fileRows.appendChild(tr);
+    }
+
+    async function loadDevices(autoOpen = true) {
+      try {
+        const res = await fetch("/api/devices");
+        if (!res.ok) {
+          if (autoOpen) await loadDir(currentPath);
+          return;
+        }
+        const data = await res.json();
+        if (data.singleDevice) {
+          deviceSelect.style.display = "none";
+          if (autoOpen) await loadDir(currentPath);
+          return;
+        }
+        const list = data.devices || [];
+        deviceSelect.style.display = "inline-block";
+        deviceSelect.innerHTML = "";
+
+        if (list.length === 0) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "No devices online";
+          deviceSelect.appendChild(opt);
+          deviceSelect.disabled = true;
+          statusMsg.textContent = "Waiting for device to connect...";
+          renderErrorState("Phone is not connected to relay.");
+          return;
+        }
+
+        deviceSelect.disabled = false;
+        const matched = selectedDeviceId
+          ? list.find((d) => d.id === selectedDeviceId || d.name.toLowerCase() === selectedDeviceId.toLowerCase())
+          : null;
+        if (matched) {
+          selectedDeviceId = matched.id;
+        } else if (list.length === 1) {
+          selectedDeviceId = list[0].id;
+        } else {
+          selectedDeviceId = "";
+        }
+        syncUrlDeviceParam(selectedDeviceId);
+
+        if (!selectedDeviceId && list.length > 1) {
+          const placeholder = document.createElement("option");
+          placeholder.value = "";
+          placeholder.textContent = `Choose device (${list.length} online)...`;
+          deviceSelect.appendChild(placeholder);
+        }
+
+        for (const dev of list) {
+          const opt = document.createElement("option");
+          opt.value = dev.id;
+          opt.textContent = dev.paused ? `${dev.name} (Paused)` : dev.name;
+          if (dev.id === selectedDeviceId) opt.selected = true;
+          deviceSelect.appendChild(opt);
+        }
+
+        if (!selectedDeviceId && list.length > 1) {
+          statusMsg.textContent = `${list.length} devices online — pick one above`;
+          renderErrorState("Select a device from the dropdown above.");
+          return;
+        }
+        if (autoOpen) await loadDir(currentPath);
+      } catch (_err) {
+        if (autoOpen) await loadDir(currentPath);
+      }
     }
 
     async function loadDir(path) {
@@ -520,8 +615,17 @@
       if (location.port === "8081") {
         location.href = `${location.protocol}//${location.hostname}:8080/`;
       } else {
-        location.href = "/";
+        const q = selectedDeviceId ? `?device=${encodeURIComponent(selectedDeviceId)}` : "";
+        location.href = `/${q}`;
       }
+    };
+
+    deviceSelect.onchange = () => {
+      selectedDeviceId = deviceSelect.value;
+      syncUrlDeviceParam(selectedDeviceId);
+      currentPath = "";
+      if (selectedDeviceId) loadDir("");
+      else renderErrorState("Select a device from the dropdown above.");
     };
 
     upBtn.onclick = () => {
@@ -531,7 +635,7 @@
       loadDir(parts.join("/"));
     };
 
-    refreshBtn.onclick = () => loadDir(currentPath);
+    refreshBtn.onclick = () => loadDevices(true);
 
     mkdirBtn.onclick = async () => {
       const name = prompt("New folder name:");
@@ -670,7 +774,7 @@
       }
     });
 
-    loadDir("");
+    loadDevices(true);
   </script>
 </body>
 </html>

@@ -98,9 +98,13 @@ data class MirrorState(
     val isRunning: Boolean = false,
     val isPaused: Boolean = false,
     val captureMode: String = "Idle",
+    val deviceName: String = "",
     val viewerCount: Int = 0,
     val remoteTouchEnabled: Boolean = true,
     val remoteFilesEnabled: Boolean = true,
+    val remoteAudioInEnabled: Boolean = true,
+    val remoteAudioOutEnabled: Boolean = true,
+    val remoteCameraEnabled: Boolean = true,
     val keepScreenAwake: Boolean = true,
     val addresses: List<String> = emptyList(),
     val relayStatus: String? = null,
@@ -116,6 +120,7 @@ class MirroringService : Service() {
         const val ACTION_REFRESH_LOCKS = "com.example.remotesupport.ACTION_REFRESH_LOCKS"
         const val ACTION_REFRESH_RELAY = "com.example.remotesupport.ACTION_REFRESH_RELAY"
         const val ACTION_REFRESH_TOUCH = "com.example.remotesupport.ACTION_REFRESH_TOUCH"
+        const val ACTION_REFRESH_MEDIA = "com.example.remotesupport.ACTION_REFRESH_MEDIA"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_RESUME_PROMPT = "extra_resume_prompt"
@@ -139,6 +144,18 @@ class MirroringService : Service() {
             _state.value = _state.value.copy(remoteFilesEnabled = enabled)
         }
 
+        fun setRemoteAudioInEnabled(enabled: Boolean) {
+            _state.value = _state.value.copy(remoteAudioInEnabled = enabled)
+        }
+
+        fun setRemoteAudioOutEnabled(enabled: Boolean) {
+            _state.value = _state.value.copy(remoteAudioOutEnabled = enabled)
+        }
+
+        fun setRemoteCameraEnabled(enabled: Boolean) {
+            _state.value = _state.value.copy(remoteCameraEnabled = enabled)
+        }
+
         fun setKeepScreenAwake(enabled: Boolean) {
             _state.value = _state.value.copy(keepScreenAwake = enabled)
         }
@@ -148,6 +165,16 @@ class MirroringService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val authenticatedSessions = CopyOnWriteArraySet<DefaultWebSocketServerSession>()
     private val frameChannel = Channel<ByteArray>(Channel.CONFLATED)
+    private val mediaChannel = Channel<ByteArray>(32)
+
+    private val mediaHelper: MediaStreamHelper by lazy {
+        MediaStreamHelper(
+            context = applicationContext,
+            hasViewers = { hasActiveViewers() },
+            sendBinaryPacket = { packet -> mediaChannel.trySend(packet) },
+            sendStatus = { msg -> broadcastStatusText(msg) }
+        )
+    }
 
     private var mediaProjection: MediaProjection? = null
     private var activeProjectionCallback: MediaProjection.Callback? = null
@@ -262,19 +289,28 @@ class MirroringService : Service() {
         super.onCreate()
         serviceScope.launch {
             for (jpegBytes in frameChannel) {
-                for (session in authenticatedSessions) {
-                    try {
-                        session.send(Frame.Binary(true, jpegBytes))
-                    } catch (_: Exception) {
-                        authenticatedSessions.remove(session)
-                        updateViewerCount()
-                    }
-                }
-                val activeRelay = relaySocket
-                if (activeRelay != null && relayConnected && activeRelay.queueSize() < 1_500_000L) {
-                    activeRelay.send(ByteString.of(*jpegBytes))
-                }
+                dispatchBinaryPacket(jpegBytes)
             }
+        }
+        serviceScope.launch {
+            for (packet in mediaChannel) {
+                dispatchBinaryPacket(packet)
+            }
+        }
+    }
+
+    private suspend fun dispatchBinaryPacket(packet: ByteArray) {
+        for (session in authenticatedSessions) {
+            try {
+                session.send(Frame.Binary(true, packet))
+            } catch (_: Exception) {
+                authenticatedSessions.remove(session)
+                updateViewerCount()
+            }
+        }
+        val activeRelay = relaySocket
+        if (activeRelay != null && relayConnected && activeRelay.queueSize() < 1_500_000L) {
+            activeRelay.send(ByteString.of(*packet))
         }
     }
 
@@ -307,6 +343,19 @@ class MirroringService : Service() {
                 } else if (current.isRunning && !current.isPaused) {
                     val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
                     broadcastStatusText(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
+                }
+                return START_NOT_STICKY
+            }
+            ACTION_REFRESH_MEDIA -> {
+                val current = _state.value
+                if (!current.remoteAudioInEnabled) {
+                    mediaHelper.stopAudioCapture()
+                }
+                if (!current.remoteAudioOutEnabled) {
+                    mediaHelper.stopSpeakerPlayback()
+                }
+                if (!current.remoteCameraEnabled) {
+                    mediaHelper.stopCamera()
                 }
                 return START_NOT_STICKY
             }
@@ -475,6 +524,7 @@ class MirroringService : Service() {
         val current = _state.value
         if (!current.isRunning || isStopping) return
         val wasPaused = current.isPaused
+        mediaHelper.stopAll()
         if (teardownProjection) {
             teardownCaptureOnly()
         }
@@ -545,7 +595,7 @@ class MirroringService : Service() {
             return
         }
 
-        startProjectionForeground()
+        startProjectionForeground(includeHardwareMedia = false)
         _state.value = _state.value.copy(
             isPaused = false,
             captureMode = "MediaProjection",
@@ -678,10 +728,20 @@ class MirroringService : Service() {
         accessibilityCaptureJob = null
     }
 
-    private fun startProjectionForeground() {
+    private fun startProjectionForeground(includeHardwareMedia: Boolean = true) {
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+            var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (includeHardwareMedia && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val cur = _state.value
+                if (cur.remoteCameraEnabled && MediaStreamHelper.hasCameraPermission(this)) {
+                    mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+                if (cur.remoteAudioInEnabled && MediaStreamHelper.hasAudioPermission(this)) {
+                    mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
+            }
+            mask
         } else {
             0
         }
@@ -862,15 +922,38 @@ class MirroringService : Service() {
                                 } else {
                                     sendTouchStatus(this)
                                 }
+                                send(Frame.Text("AUDIO_IN:${mediaHelper.activeAudioInMode.uppercase()}"))
+                                send(
+                                    Frame.Text(
+                                        if (mediaHelper.activeCameraMode == "off") {
+                                            "CAMERA_OFF"
+                                        } else {
+                                            "CAMERA_ON:${mediaHelper.activeCameraMode}"
+                                        }
+                                    )
+                                )
                                 latestJpegBytes?.let { send(Frame.Binary(true, it)) }
 
                                 for (frame in incoming) {
-                                    if (frame !is Frame.Text) continue
-                                    val text = frame.readText().trim()
-                                    when {
-                                        text == "HELLO" -> Unit
-                                        text == "PING" -> send(Frame.Text("PONG"))
-                                        text.startsWith("{") -> handleControlMessage(text)
+                                    when (frame) {
+                                        is Frame.Binary -> {
+                                            val data = frame.data
+                                            if (data.size > 2 && data[0] == MediaStreamHelper.TAG_AUDIO_TO_PHONE) {
+                                                mediaHelper.playIncomingSpeakerPcm(
+                                                    data,
+                                                    _state.value.remoteAudioOutEnabled
+                                                )
+                                            }
+                                        }
+                                        is Frame.Text -> {
+                                            val text = frame.readText().trim()
+                                            when {
+                                                text == "HELLO" -> Unit
+                                                text == "PING" -> send(Frame.Text("PONG"))
+                                                text.startsWith("{") -> handleControlMessage(text)
+                                            }
+                                        }
+                                        else -> Unit
                                     }
                                 }
                             } finally {
@@ -916,6 +999,27 @@ class MirroringService : Service() {
 
         get("/files") {
             call.respondText(filesHtmlContent, ContentType.Text.Html)
+        }
+
+        get("/api/devices") {
+            val deviceId = NetworkHelper.getOrCreateDeviceId(this@MirroringService)
+            val deviceName = _state.value.deviceName.ifEmpty {
+                NetworkHelper.getSavedDeviceName(this@MirroringService)
+            }
+            val current = _state.value
+            val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+            val entry = JSONObject()
+                .put("id", deviceId)
+                .put("name", deviceName)
+                .put("paused", current.isPaused)
+                .put("touch", touchActive)
+            val arr = org.json.JSONArray().put(entry)
+            val body = JSONObject()
+                .put("ok", true)
+                .put("singleDevice", true)
+                .put("devices", arr)
+                .toString()
+            call.respondText(body, ContentType.Application.Json, HttpStatusCode.OK)
         }
 
         post("/api/auth") {
@@ -1039,11 +1143,28 @@ class MirroringService : Service() {
 
     private fun handleControlMessage(rawJson: String) {
         val current = _state.value
-        if (current.isPaused || !current.remoteTouchEnabled || !UiAutomationService.isServiceEnabled()) {
-            return
-        }
         try {
             val obj = JSONObject(rawJson)
+            when (obj.optString("type")) {
+                "camera" -> {
+                    val mode = obj.optString("mode", "off")
+                    serviceScope.launch {
+                        mediaHelper.startCamera(mode, current.remoteCameraEnabled)
+                    }
+                    return
+                }
+                "audio_in" -> {
+                    val mode = obj.optString("mode", "off")
+                    serviceScope.launch {
+                        mediaHelper.startAudioCapture(mode, mediaProjection, current.remoteAudioInEnabled)
+                    }
+                    return
+                }
+            }
+
+            if (current.isPaused || !current.remoteTouchEnabled || !UiAutomationService.isServiceEnabled()) {
+                return
+            }
             when (obj.optString("type")) {
                 "tap" -> {
                     val nx = obj.optDouble("x", -1.0).toFloat()
@@ -1094,6 +1215,7 @@ class MirroringService : Service() {
 
         pendingUnlockCheckRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingUnlockCheckRunnable = null
+        mediaHelper.stopAll()
         stopAccessibilityCapture()
         screenWatchdogJob?.cancel()
         screenWatchdogJob = null
@@ -1109,6 +1231,7 @@ class MirroringService : Service() {
             isRunning = false,
             isPaused = false,
             captureMode = "Idle",
+            deviceName = "",
             viewerCount = 0,
             addresses = emptyList(),
             relayStatus = null
@@ -1129,6 +1252,7 @@ class MirroringService : Service() {
     override fun onDestroy() {
         stopMirroring()
         frameChannel.close()
+        mediaChannel.close()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -1300,11 +1424,15 @@ class MirroringService : Service() {
             if (webhookUrl.isEmpty()) return@launch
 
             val relayUrl = NetworkHelper.getSavedRelayUrl(this@MirroringService).trimEnd('/')
+            val deviceId = NetworkHelper.getOrCreateDeviceId(this@MirroringService)
+            val deviceName = _state.value.deviceName.ifEmpty {
+                NetworkHelper.getSavedDeviceName(this@MirroringService)
+            }
             val message = buildString {
-                append("**Remote Support** (").append(reason).append(")\n")
+                append("**Remote Support** — `").append(deviceName).append("` (").append(reason).append(")\n")
                 if (relayUrl.isNotEmpty()) {
-                    append("Relay Screen: ").append(relayUrl).append('\n')
-                    append("Relay Files: ").append(relayUrl).append("/files (")
+                    append("Relay Screen: ").append(relayUrl).append("/?device=").append(deviceId).append('\n')
+                    append("Relay Files: ").append(relayUrl).append("/files?device=").append(deviceId).append(" (")
                         .append(if (relayConnected) "Connected" else "Connecting").append(")\n")
                 }
                 append("LAN Screen (`").append(SERVER_PORT).append("`): ").append(NetworkHelper.formatAddressUrls(currentIps, SERVER_PORT)).append('\n')
@@ -1353,14 +1481,28 @@ class MirroringService : Service() {
                 forceNextFrame = true
                 val current = _state.value
                 val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
+                val deviceId = NetworkHelper.getOrCreateDeviceId(this@MirroringService)
+                val localName = NetworkHelper.getSavedDeviceName(this@MirroringService)
                 val hello = JSONObject()
                     .put("type", "hello")
+                    .put("deviceId", deviceId)
+                    .put("name", localName)
                     .put("paused", current.isPaused)
                     .put("touch", touchActive)
                     .toString()
                 webSocket.send(hello)
                 latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
-                _state.value = _state.value.copy(relayStatus = "Relay connected")
+                _state.value = _state.value.copy(
+                    deviceName = localName,
+                    relayStatus = "Relay connected ($localName)"
+                )
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                val arr = bytes.toByteArray()
+                if (arr.size > 2 && arr[0] == MediaStreamHelper.TAG_AUDIO_TO_PHONE) {
+                    mediaHelper.playIncomingSpeakerPcm(arr, _state.value.remoteAudioOutEnabled)
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -1375,6 +1517,14 @@ class MirroringService : Service() {
                             val touchActive = current.remoteTouchEnabled && UiAutomationService.isServiceEnabled()
                             webSocket.send(if (touchActive) "TOUCH_ON" else "TOUCH_OFF")
                         }
+                        webSocket.send("AUDIO_IN:${mediaHelper.activeAudioInMode.uppercase()}")
+                        webSocket.send(
+                            if (mediaHelper.activeCameraMode == "off") {
+                                "CAMERA_OFF"
+                            } else {
+                                "CAMERA_ON:${mediaHelper.activeCameraMode}"
+                            }
+                        )
                         latestJpegBytes?.let { webSocket.send(ByteString.of(*it)) }
                     }
                     "NO_VIEWERS" -> {
@@ -1383,16 +1533,28 @@ class MirroringService : Service() {
                     else -> {
                         try {
                             val obj = JSONObject(text)
-                            if (obj.optString("type") == "fs_req") {
-                                serviceScope.launch {
-                                    val reply = FileManagerHelper.handleRelayRpc(
-                                        obj,
-                                        _state.value.remoteFilesEnabled,
-                                        applicationContext
-                                    )
-                                    webSocket.send(reply)
+                            when (obj.optString("type")) {
+                                "registered" -> {
+                                    val assignedName = obj.optString("name").trim()
+                                    if (assignedName.isNotEmpty()) {
+                                        _state.value = _state.value.copy(
+                                            deviceName = assignedName,
+                                            relayStatus = "Relay connected as \"$assignedName\""
+                                        )
+                                    }
+                                    return
                                 }
-                                return
+                                "fs_req" -> {
+                                    serviceScope.launch {
+                                        val reply = FileManagerHelper.handleRelayRpc(
+                                            obj,
+                                            _state.value.remoteFilesEnabled,
+                                            applicationContext
+                                        )
+                                        webSocket.send(reply)
+                                    }
+                                    return
+                                }
                             }
                         } catch (_: Exception) {
                             // Fall through to control handler

@@ -40,15 +40,45 @@ class MainActivity : AppCompatActivity() {
     private lateinit var installPermissionBtn: Button
     private lateinit var batteryStatusText: TextView
     private lateinit var batteryBtn: Button
+    private lateinit var micStatusText: TextView
+    private lateinit var micBtn: Button
+    private lateinit var cameraStatusText: TextView
+    private lateinit var cameraBtn: Button
+    private lateinit var deviceNameInput: EditText
     private lateinit var relayInput: EditText
     private lateinit var relayStatusText: TextView
     private lateinit var webhookInput: EditText
     private lateinit var webhookStatusText: TextView
     private lateinit var touchSwitch: MaterialSwitch
     private lateinit var filesSwitch: MaterialSwitch
+    private lateinit var audioInSwitch: MaterialSwitch
+    private lateinit var audioOutSwitch: MaterialSwitch
+    private lateinit var cameraSwitch: MaterialSwitch
     private lateinit var keepAwakeSwitch: MaterialSwitch
     private lateinit var startBtn: Button
     private lateinit var stopBtn: Button
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Toast.makeText(
+            this,
+            if (granted) "Microphone access granted" else "Microphone permission denied",
+            Toast.LENGTH_SHORT
+        ).show()
+        renderState(MirroringService.state.value)
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Toast.makeText(
+            this,
+            if (granted) "Camera access granted" else "Camera permission denied",
+            Toast.LENGTH_SHORT
+        ).show()
+        renderState(MirroringService.state.value)
+    }
 
     private val storagePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -149,6 +179,26 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { requestBatteryExemption() }
         }
 
+        micStatusText = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 16, 0, 8)
+        }
+
+        micBtn = Button(this).apply {
+            text = "Grant Microphone Permission (Sound Capture)"
+            setOnClickListener { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        }
+
+        cameraStatusText = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 16, 0, 8)
+        }
+
+        cameraBtn = Button(this).apply {
+            text = "Grant Camera Permission (Remote Camera)"
+            setOnClickListener { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) }
+        }
+
         touchSwitch = MaterialSwitch(this).apply {
             text = "Allow Remote Touch Control"
             isChecked = MirroringService.state.value.remoteTouchEnabled
@@ -172,6 +222,48 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        audioInSwitch = MaterialSwitch(this).apply {
+            text = "Allow Phone Sound Input (Mic / Audio -> Browser)"
+            isChecked = MirroringService.state.value.remoteAudioInEnabled
+            setPadding(0, 8, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                MirroringService.setRemoteAudioInEnabled(isChecked)
+                if (MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_REFRESH_MEDIA
+                    })
+                }
+            }
+        }
+
+        audioOutSwitch = MaterialSwitch(this).apply {
+            text = "Allow Phone Speaker Output (Browser Mic -> Phone)"
+            isChecked = MirroringService.state.value.remoteAudioOutEnabled
+            setPadding(0, 8, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                MirroringService.setRemoteAudioOutEnabled(isChecked)
+                if (MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_REFRESH_MEDIA
+                    })
+                }
+            }
+        }
+
+        cameraSwitch = MaterialSwitch(this).apply {
+            text = "Allow Remote Camera Access (Front / Back)"
+            isChecked = MirroringService.state.value.remoteCameraEnabled
+            setPadding(0, 8, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                MirroringService.setRemoteCameraEnabled(isChecked)
+                if (MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_REFRESH_MEDIA
+                    })
+                }
+            }
+        }
+
         keepAwakeSwitch = MaterialSwitch(this).apply {
             text = "Prevent Auto-Lock (Keep Screen Awake)"
             isChecked = MirroringService.state.value.keepScreenAwake
@@ -181,6 +273,25 @@ class MainActivity : AppCompatActivity() {
                 if (MirroringService.state.value.isRunning) {
                     startService(Intent(this@MainActivity, MirroringService::class.java).apply {
                         action = MirroringService.ACTION_REFRESH_LOCKS
+                    })
+                }
+            }
+        }
+
+        deviceNameInput = EditText(this).apply {
+            hint = "Unique Device Name (e.g. Pixel-7-a3f9)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setText(NetworkHelper.getSavedDeviceName(this@MainActivity))
+            setSingleLine(true)
+        }
+
+        val saveDeviceNameBtn = Button(this).apply {
+            text = "Save Device Name"
+            setOnClickListener {
+                saveDeviceNameFromInput(showToast = true)
+                if (MirroringService.state.value.isRunning) {
+                    startService(Intent(this@MainActivity, MirroringService::class.java).apply {
+                        action = MirroringService.ACTION_REFRESH_RELAY
                     })
                 }
             }
@@ -264,9 +375,18 @@ class MainActivity : AppCompatActivity() {
         root.addView(installPermissionBtn)
         root.addView(batteryStatusText)
         root.addView(batteryBtn)
+        root.addView(micStatusText)
+        root.addView(micBtn)
+        root.addView(cameraStatusText)
+        root.addView(cameraBtn)
         root.addView(touchSwitch)
         root.addView(filesSwitch)
+        root.addView(audioInSwitch)
+        root.addView(audioOutSwitch)
+        root.addView(cameraSwitch)
         root.addView(keepAwakeSwitch)
+        root.addView(deviceNameInput)
+        root.addView(saveDeviceNameBtn)
         root.addView(relayInput)
         root.addView(relayStatusText)
         root.addView(saveRelayBtn)
@@ -326,7 +446,9 @@ class MainActivity : AppCompatActivity() {
         val screenUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.SERVER_PORT)
         val fileUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.FILE_SERVER_PORT)
         val savedRelay = NetworkHelper.getSavedRelayUrl(this)
-        ipText.text = "Cloud Relay (Anywhere):\nScreen: $savedRelay\nFiles: $savedRelay/files\n\nDirect Wi-Fi / LAN:\nScreen (Port ${MirroringService.SERVER_PORT}):\n$screenUrls\n\nFiles (Port ${MirroringService.FILE_SERVER_PORT}):\n$fileUrls"
+        val deviceId = NetworkHelper.getOrCreateDeviceId(this)
+        val activeName = state.deviceName.ifEmpty { NetworkHelper.getSavedDeviceName(this) }
+        ipText.text = "Device: $activeName\nCloud Relay (Anywhere):\nScreen: $savedRelay/?device=$deviceId\nFiles: $savedRelay/files?device=$deviceId\n\nDirect Wi-Fi / LAN:\nScreen (Port ${MirroringService.SERVER_PORT}):\n$screenUrls\n\nFiles (Port ${MirroringService.FILE_SERVER_PORT}):\n$fileUrls"
 
         accessibilityStatusText.text = when {
             UiAutomationService.canTakeScreenshot() ->
@@ -365,11 +487,36 @@ class MainActivity : AppCompatActivity() {
         }
         batteryBtn.isEnabled = !ignoringBattery
 
+        val hasMic = MediaStreamHelper.hasAudioPermission(this)
+        micStatusText.text = if (hasMic) {
+            "Microphone Permission: Granted"
+        } else {
+            "Microphone Permission: Not Granted (required for Sound Capture)"
+        }
+        micBtn.isEnabled = !hasMic
+
+        val hasCamera = MediaStreamHelper.hasCameraPermission(this)
+        cameraStatusText.text = if (hasCamera) {
+            "Camera Permission: Granted"
+        } else {
+            "Camera Permission: Not Granted (required for Camera Access)"
+        }
+        cameraBtn.isEnabled = !hasCamera
+
         if (touchSwitch.isChecked != state.remoteTouchEnabled) {
             touchSwitch.isChecked = state.remoteTouchEnabled
         }
         if (filesSwitch.isChecked != state.remoteFilesEnabled) {
             filesSwitch.isChecked = state.remoteFilesEnabled
+        }
+        if (audioInSwitch.isChecked != state.remoteAudioInEnabled) {
+            audioInSwitch.isChecked = state.remoteAudioInEnabled
+        }
+        if (audioOutSwitch.isChecked != state.remoteAudioOutEnabled) {
+            audioOutSwitch.isChecked = state.remoteAudioOutEnabled
+        }
+        if (cameraSwitch.isChecked != state.remoteCameraEnabled) {
+            cameraSwitch.isChecked = state.remoteCameraEnabled
         }
         if (keepAwakeSwitch.isChecked != state.keepScreenAwake) {
             keepAwakeSwitch.isChecked = state.keepScreenAwake
@@ -421,6 +568,16 @@ class MainActivity : AppCompatActivity() {
                 stopBtn.isEnabled = false
             }
         }
+    }
+
+    private fun saveDeviceNameFromInput(showToast: Boolean): String {
+        val raw = deviceNameInput.text.toString()
+        val saved = NetworkHelper.saveDeviceName(this, raw)
+        deviceNameInput.setText(saved)
+        if (showToast) {
+            Toast.makeText(this, "Device name saved: $saved", Toast.LENGTH_SHORT).show()
+        }
+        return saved
     }
 
     private fun saveRelayFromInput(showToast: Boolean): Boolean {
@@ -514,6 +671,7 @@ class MainActivity : AppCompatActivity() {
             requestMediaProjection()
             return
         }
+        saveDeviceNameFromInput(showToast = false)
         val typedRelay = relayInput.text.toString().trim()
         if (typedRelay.isNotEmpty() && !saveRelayFromInput(showToast = true)) {
             return

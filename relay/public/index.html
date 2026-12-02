@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0f172a" />
-  <meta name="description" content="Remote Support browser screen viewer and touch controller." />
+  <meta name="description" content="Remote Support browser screen, camera, two-way audio, and touch controller." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f172a'/%3E%3Crect x='15' y='11' width='22' height='42' rx='5' fill='%23f8fafc'/%3E%3Crect x='17' y='15' width='18' height='31' rx='2' fill='%231e293b'/%3E%3Crect x='19' y='20' width='14' height='12' rx='2' fill='%232563eb'/%3E%3Ccircle cx='38' cy='23' r='4' fill='%2338bdf8'/%3E%3Cpath d='M44 18q5 5 0 10M48 14q8 9 0 18' fill='none' stroke='%2338bdf8' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E" />
   <title>Remote Support Viewer</title>
   <style>
@@ -12,10 +12,12 @@
       color-scheme: dark;
       --bg: #0f172a;
       --surface: #1e293b;
+      --surface-elevated: #273449;
       --border: rgba(255, 255, 255, 0.12);
       --text: #f8fafc;
       --muted: #94a3b8;
       --accent: #3b82f6;
+      --ok: #22c55e;
       --danger: #ef4444;
     }
     * { box-sizing: border-box; }
@@ -31,33 +33,35 @@
       padding: 16px;
       gap: 12px;
     }
-    button {
+    button, select {
       min-height: 44px;
-      padding: 8px 14px;
+      padding: 8px 12px;
       border: 1px solid var(--border);
       border-radius: 8px;
-      background: var(--accent);
-      color: #fff;
+      background: var(--surface-elevated);
+      color: var(--text);
       font-weight: 600;
       font-size: 0.875rem;
       cursor: pointer;
       transition: transform 150ms cubic-bezier(0.2, 0, 0, 1);
     }
+    button.primary { background: var(--accent); color: #fff; }
+    button.active { background: #15803d; color: #fff; border-color: rgba(34, 197, 94, 0.5); }
+    button.secondary { background: #334155; }
+    button.danger { background: var(--danger); color: #fff; }
     button:active:not(:disabled) { transform: scale(0.96); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
     @media (prefers-reduced-motion: reduce) {
-      button { transition: none; }
+      button, select { transition: none; }
       button:active:not(:disabled) { transform: none; }
     }
-    button.secondary { background: #334155; }
-    button.danger { background: var(--danger); }
     #viewer {
       display: flex;
       flex-direction: column;
       align-items: center;
       gap: 12px;
       width: 100%;
-      max-width: 1100px;
+      max-width: 1280px;
     }
     .toolbar {
       display: flex;
@@ -66,31 +70,82 @@
       justify-content: space-between;
       gap: 8px;
       width: 100%;
-      padding: 8px 12px;
+      padding: 10px 12px;
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
       font-size: 0.875rem;
       font-variant-numeric: tabular-nums;
     }
-    .controls { display: flex; gap: 8px; flex-wrap: wrap; }
-    canvas {
+    #status-text { color: var(--text); min-width: 180px; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    #device-select {
+      display: none;
+      max-width: 220px;
+      background: #0f172a;
+    }
+    .stage {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      align-items: flex-start;
+      gap: 16px;
+      width: 100%;
+    }
+    #screen-canvas {
       max-width: 100%;
       max-height: 82vh;
       background: #000;
-      border-radius: 8px;
+      border-radius: 10px;
       border: 1px solid var(--border);
       cursor: crosshair;
       touch-action: none;
       user-select: none;
+    }
+    #camera-panel {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      max-width: 100%;
+    }
+    .camera-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    #camera-canvas {
+      max-width: 340px;
+      max-height: 60vh;
+      background: #000;
+      border-radius: 8px;
+      border: 1px solid var(--border);
     }
   </style>
 </head>
 <body>
   <div id="viewer">
     <div class="toolbar">
-      <span id="status-text" aria-live="polite">Connecting to phone...</span>
+      <span id="status-text" aria-live="polite">Connecting...</span>
       <div class="controls">
+        <select id="device-select" aria-label="Select connected device"></select>
+        <select id="camera-select" aria-label="Phone camera">
+          <option value="off">Camera: Off</option>
+          <option value="back">Camera: Back</option>
+          <option value="front">Camera: Front</option>
+        </select>
+        <select id="audio-in-select" aria-label="Phone sound">
+          <option value="off">Sound: Off</option>
+          <option value="mic">Sound: Phone Mic</option>
+          <option value="playback">Sound: Device Audio</option>
+        </select>
+        <button id="talk-btn" type="button" class="secondary">Talk: Off</button>
         <button id="files-btn" type="button" class="secondary">Files</button>
         <button type="button" class="secondary" data-action="back">Back</button>
         <button type="button" class="secondary" data-action="home">Home</button>
@@ -99,24 +154,65 @@
         <button id="disconnect-btn" type="button" class="danger">Disconnect</button>
       </div>
     </div>
-    <canvas id="screen-canvas"></canvas>
+
+    <div class="stage">
+      <canvas id="screen-canvas"></canvas>
+      <div id="camera-panel">
+        <div class="camera-head">
+          <span id="camera-label">Camera</span>
+          <button id="camera-close-btn" type="button" class="secondary" style="min-height: 32px; padding: 4px 10px;">Close</button>
+        </div>
+        <canvas id="camera-canvas"></canvas>
+      </div>
+    </div>
   </div>
 
   <script>
     const statusText = document.getElementById("status-text");
+    const deviceSelect = document.getElementById("device-select");
+    const cameraSelect = document.getElementById("camera-select");
+    const audioInSelect = document.getElementById("audio-in-select");
+    const talkBtn = document.getElementById("talk-btn");
     const filesBtn = document.getElementById("files-btn");
     const reconnectBtn = document.getElementById("reconnect-btn");
     const disconnectBtn = document.getElementById("disconnect-btn");
     const canvas = document.getElementById("screen-canvas");
     const ctx = canvas.getContext("2d");
+    const cameraPanel = document.getElementById("camera-panel");
+    const cameraLabel = document.getElementById("camera-label");
+    const cameraCloseBtn = document.getElementById("camera-close-btn");
+    const cameraCanvas = document.getElementById("camera-canvas");
+    const cameraCtx = cameraCanvas.getContext("2d");
+
+    const params = new URLSearchParams(location.search);
+    let selectedDeviceId = (params.get("device") || "").trim();
 
     let ws = null;
-    let rendering = false;
+    let screenRendering = false;
+    let cameraRendering = false;
     let dragStart = null;
     let manualDisconnect = false;
     let reconnectTimer = null;
     let heartbeatTimer = null;
     let lastMessageAt = 0;
+
+    // Phone audio playback (16kHz Int16LE mono PCM)
+    let playbackCtx = null;
+    let nextPlayTime = 0;
+
+    // Browser mic -> phone speaker (16kHz Int16LE mono PCM)
+    let talkActive = false;
+    let micStream = null;
+    let micCtx = null;
+    let micSource = null;
+    let micProcessor = null;
+
+    function syncUrlDeviceParam(id) {
+      const nextUrl = new URL(location.href);
+      if (id) nextUrl.searchParams.set("device", id);
+      else nextUrl.searchParams.delete("device");
+      history.replaceState(null, "", nextUrl.toString());
+    }
 
     function normalizedCoords(clientX, clientY) {
       const rect = canvas.getBoundingClientRect();
@@ -145,6 +241,216 @@
       }
     }
 
+    function resetVisualCanvases() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      cameraCtx.clearRect(0, 0, cameraCanvas.width, cameraCanvas.height);
+      cameraPanel.style.display = "none";
+      cameraSelect.value = "off";
+      audioInSelect.value = "off";
+    }
+
+    function updateDevicesDropdown(list) {
+      if (location.port === "8080") {
+        deviceSelect.style.display = "none";
+        return;
+      }
+      deviceSelect.style.display = "inline-block";
+      deviceSelect.innerHTML = "";
+
+      if (!list || list.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No devices online";
+        deviceSelect.appendChild(opt);
+        deviceSelect.disabled = true;
+        return;
+      }
+
+      deviceSelect.disabled = false;
+      const hasMatch = selectedDeviceId && list.some(
+        (d) => d.id === selectedDeviceId || d.name.toLowerCase() === selectedDeviceId.toLowerCase()
+      );
+      if (!selectedDeviceId && list.length === 1) {
+        selectedDeviceId = list[0].id;
+        syncUrlDeviceParam(selectedDeviceId);
+      } else if (!hasMatch && list.length > 1) {
+        const promptOpt = document.createElement("option");
+        promptOpt.value = "";
+        promptOpt.textContent = `Choose device (${list.length} online)...`;
+        deviceSelect.appendChild(promptOpt);
+      }
+
+      for (const dev of list) {
+        const opt = document.createElement("option");
+        opt.value = dev.id;
+        opt.textContent = dev.paused ? `${dev.name} (Paused)` : dev.name;
+        if (dev.id === selectedDeviceId || dev.name.toLowerCase() === selectedDeviceId.toLowerCase()) {
+          opt.selected = true;
+          selectedDeviceId = dev.id;
+        }
+        deviceSelect.appendChild(opt);
+      }
+    }
+
+    function ensurePlaybackContext() {
+      if (!playbackCtx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        playbackCtx = new AudioCtx({ sampleRate: 16000 });
+        nextPlayTime = playbackCtx.currentTime;
+      }
+      if (playbackCtx.state === "suspended") {
+        playbackCtx.resume().catch(() => {});
+      }
+    }
+
+    function playPcmPacket(arrayBuffer) {
+      if (audioInSelect.value === "off") return;
+      ensurePlaybackContext();
+      const samples = new Int16Array(arrayBuffer, 2);
+      if (samples.length === 0) return;
+
+      const audioBuf = playbackCtx.createBuffer(1, samples.length, 16000);
+      const channel = audioBuf.getChannelData(0);
+      for (let i = 0; i < samples.length; i++) {
+        channel[i] = samples[i] / 32768;
+      }
+
+      const now = playbackCtx.currentTime;
+      if (nextPlayTime < now || nextPlayTime - now > 0.35) {
+        nextPlayTime = now + 0.04;
+      }
+      const src = playbackCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(playbackCtx.destination);
+      src.start(nextPlayTime);
+      nextPlayTime += audioBuf.duration;
+    }
+
+    async function renderScreenJpeg(blob) {
+      if (screenRendering) return;
+      screenRendering = true;
+      try {
+        const bitmap = await createImageBitmap(blob);
+        if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+          canvas.width = bitmap.width;
+          canvas.height = bitmap.height;
+        }
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+      } finally {
+        screenRendering = false;
+      }
+    }
+
+    async function renderCameraJpeg(blob, rotStep) {
+      if (cameraRendering) return;
+      cameraRendering = true;
+      try {
+        const bitmap = await createImageBitmap(blob);
+        const swap = rotStep === 1 || rotStep === 3;
+        const w = swap ? bitmap.height : bitmap.width;
+        const h = swap ? bitmap.width : bitmap.height;
+        if (cameraCanvas.width !== w || cameraCanvas.height !== h) {
+          cameraCanvas.width = w;
+          cameraCanvas.height = h;
+        }
+        cameraCtx.save();
+        cameraCtx.translate(w / 2, h / 2);
+        cameraCtx.rotate((rotStep * Math.PI) / 2);
+        cameraCtx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+        cameraCtx.restore();
+        bitmap.close();
+      } finally {
+        cameraRendering = false;
+      }
+    }
+
+    function downsampleToInt16(float32Input, inputRate, targetRate) {
+      if (inputRate === targetRate) {
+        const out = new Int16Array(float32Input.length);
+        for (let i = 0; i < float32Input.length; i++) {
+          const s = Math.max(-1, Math.min(1, float32Input[i]));
+          out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        return out;
+      }
+      const ratio = inputRate / targetRate;
+      const outLen = Math.max(1, Math.floor(float32Input.length / ratio));
+      const out = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const idx = Math.min(float32Input.length - 1, Math.floor(i * ratio));
+        const s = Math.max(-1, Math.min(1, float32Input[idx]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return out;
+    }
+
+    async function startTalk() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        statusText.textContent = "Browser Mic requires HTTPS (use Render URL) or localhost";
+        return;
+      }
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        micCtx = new AudioCtx();
+        if (micCtx.state === "suspended") await micCtx.resume();
+        micSource = micCtx.createMediaStreamSource(micStream);
+        micProcessor = micCtx.createScriptProcessor(2048, 1, 1);
+
+        micProcessor.onaudioprocess = (e) => {
+          if (!talkActive || !ws || ws.readyState !== WebSocket.OPEN) return;
+          const samples = e.inputBuffer.getChannelData(0);
+          const pcm = downsampleToInt16(samples, micCtx.sampleRate, 16000);
+          const packet = new Uint8Array(2 + pcm.byteLength);
+          packet[0] = 0x04;
+          packet[1] = 0x00;
+          packet.set(new Uint8Array(pcm.buffer), 2);
+          ws.send(packet.buffer);
+        };
+
+        micSource.connect(micProcessor);
+        micProcessor.connect(micCtx.destination);
+        talkActive = true;
+        talkBtn.textContent = "Talk: On";
+        talkBtn.classList.remove("secondary");
+        talkBtn.classList.add("active");
+      } catch (err) {
+        stopTalk();
+        statusText.textContent = `Mic error: ${err.message}`;
+      }
+    }
+
+    function stopTalk() {
+      talkActive = false;
+      talkBtn.textContent = "Talk: Off";
+      talkBtn.classList.remove("active");
+      talkBtn.classList.add("secondary");
+      if (micProcessor) {
+        micProcessor.onaudioprocess = null;
+        micProcessor.disconnect();
+        micProcessor = null;
+      }
+      if (micSource) {
+        micSource.disconnect();
+        micSource = null;
+      }
+      if (micStream) {
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+      }
+      if (micCtx) {
+        micCtx.close().catch(() => {});
+        micCtx = null;
+      }
+    }
+
     function connectStream() {
       clearTimers();
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -152,10 +458,11 @@
         ws.close();
       }
 
-      statusText.textContent = "Connecting to phone...";
+      statusText.textContent = "Connecting...";
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const socket = new WebSocket(`${proto}//${location.host}/stream`);
-      socket.binaryType = "blob";
+      const query = selectedDeviceId ? `?device=${encodeURIComponent(selectedDeviceId)}` : "";
+      const socket = new WebSocket(`${proto}//${location.host}/stream${query}`);
+      socket.binaryType = "arraybuffer";
       ws = socket;
 
       socket.onopen = () => {
@@ -174,34 +481,73 @@
       socket.onmessage = async (event) => {
         lastMessageAt = Date.now();
         if (typeof event.data === "string") {
-          if (event.data === "AUTH_OK") {
+          const text = event.data;
+          if (text.startsWith("{")) {
+            try {
+              const msg = JSON.parse(text);
+              if (msg.type === "devices") {
+                updateDevicesDropdown(msg.devices || []);
+              } else if (msg.type === "selected") {
+                selectedDeviceId = msg.deviceId || selectedDeviceId;
+                syncUrlDeviceParam(selectedDeviceId);
+                statusText.textContent = `Connected to ${msg.name || selectedDeviceId}`;
+              }
+            } catch (_) {}
+            return;
+          }
+
+          if (text === "AUTH_OK") {
             statusText.textContent = "Connected";
-          } else if (event.data === "CAPTURE_PAUSED") {
-            statusText.textContent = "Phone locked / paused — waiting for unlock & resume";
-          } else if (event.data === "CAPTURE_RESUMED") {
+          } else if (text === "SELECT_DEVICE") {
+            statusText.textContent = "Multiple phones connected — pick a device above";
+          } else if (text === "CAPTURE_PAUSED") {
+            statusText.textContent = "Phone locked / paused — waiting to resume";
+          } else if (text === "CAPTURE_RESUMED") {
             statusText.textContent = "Screen share resumed";
-          } else if (event.data === "PHONE_OFFLINE") {
-            statusText.textContent = "Waiting for phone to connect...";
-          } else if (event.data === "TOUCH_ON") {
+          } else if (text === "PHONE_OFFLINE") {
+            statusText.textContent = selectedDeviceId
+              ? "Selected device offline — waiting to reconnect..."
+              : "Waiting for a device to connect...";
+          } else if (text === "TOUCH_ON") {
             statusText.textContent = "Touch active • Click to tap, drag to swipe";
-          } else if (event.data === "TOUCH_OFF") {
+          } else if (text === "TOUCH_OFF") {
             statusText.textContent = "View-only (Accessibility touch disabled on phone)";
+          } else if (text.startsWith("CAMERA_ON:")) {
+            const camMode = text.slice("CAMERA_ON:".length);
+            cameraSelect.value = camMode;
+            cameraLabel.textContent = camMode === "front" ? "Front Camera" : "Back Camera";
+            cameraPanel.style.display = "flex";
+          } else if (text === "CAMERA_OFF") {
+            cameraSelect.value = "off";
+            cameraPanel.style.display = "none";
+          } else if (text.startsWith("CAMERA_ERR:")) {
+            cameraSelect.value = "off";
+            cameraPanel.style.display = "none";
+            statusText.textContent = text.slice("CAMERA_ERR:".length);
+          } else if (text.startsWith("AUDIO_IN:")) {
+            const mode = text.slice("AUDIO_IN:".length).toLowerCase();
+            if (["off", "mic", "playback"].includes(mode)) {
+              audioInSelect.value = mode;
+            }
+          } else if (text.startsWith("AUDIO_ERR:")) {
+            audioInSelect.value = "off";
+            statusText.textContent = text.slice("AUDIO_ERR:".length);
           }
           return;
         }
 
-        if (rendering) return;
-        rendering = true;
-        try {
-          const bitmap = await createImageBitmap(event.data);
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-          }
-          ctx.drawImage(bitmap, 0, 0);
-          bitmap.close();
-        } finally {
-          rendering = false;
+        const bytes = new Uint8Array(event.data);
+        if (bytes.length < 2) return;
+        const tag = bytes[0];
+        if (tag === 0x03) {
+          playPcmPacket(event.data);
+        } else if (tag === 0x02) {
+          const rotStep = bytes[1] & 0x03;
+          const blob = new Blob([bytes.subarray(2)], { type: "image/jpeg" });
+          await renderCameraJpeg(blob, rotStep);
+        } else if (tag === 0xff || tag === 0x01) {
+          const payload = tag === 0xff ? bytes : bytes.subarray(2);
+          await renderScreenJpeg(new Blob([payload], { type: "image/jpeg" }));
         }
       };
 
@@ -222,6 +568,36 @@
         reconnectTimer = setTimeout(connectStream, 2500);
       };
     }
+
+    deviceSelect.addEventListener("change", () => {
+      selectedDeviceId = deviceSelect.value;
+      syncUrlDeviceParam(selectedDeviceId);
+      resetVisualCanvases();
+      sendControl({ type: "select_device", deviceId: selectedDeviceId });
+    });
+
+    cameraSelect.addEventListener("change", () => {
+      const mode = cameraSelect.value;
+      if (mode === "off") cameraPanel.style.display = "none";
+      sendControl({ type: "camera", mode });
+    });
+
+    cameraCloseBtn.addEventListener("click", () => {
+      cameraSelect.value = "off";
+      cameraPanel.style.display = "none";
+      sendControl({ type: "camera", mode: "off" });
+    });
+
+    audioInSelect.addEventListener("change", () => {
+      const mode = audioInSelect.value;
+      if (mode !== "off") ensurePlaybackContext();
+      sendControl({ type: "audio_in", mode });
+    });
+
+    talkBtn.addEventListener("click", () => {
+      if (talkActive) stopTalk();
+      else startTalk();
+    });
 
     reconnectBtn.addEventListener("click", () => {
       manualDisconnect = false;
@@ -280,12 +656,14 @@
       if (location.port === "8080") {
         window.open(`${location.protocol}//${location.hostname}:8081/`, "_blank");
       } else {
-        window.open("/files", "_blank");
+        const q = selectedDeviceId ? `?device=${encodeURIComponent(selectedDeviceId)}` : "";
+        window.open(`/files${q}`, "_blank");
       }
     });
 
     disconnectBtn.addEventListener("click", () => {
       manualDisconnect = true;
+      stopTalk();
       clearTimers();
       if (ws) ws.close();
       statusText.textContent = "Disconnected — click Reconnect to resume";
