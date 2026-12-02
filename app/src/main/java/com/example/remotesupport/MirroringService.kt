@@ -165,7 +165,7 @@ class MirroringService : Service() {
     private val relayClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .pingInterval(15, TimeUnit.SECONDS)
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .build()
     }
@@ -991,11 +991,13 @@ class MirroringService : Service() {
             val webhookUrl = NetworkHelper.getSavedWebhookUrl(this@MirroringService)
             if (webhookUrl.isEmpty()) return@launch
 
-            val relayUrl = NetworkHelper.getSavedRelayUrl(this@MirroringService)
+            val relayUrl = NetworkHelper.getSavedRelayUrl(this@MirroringService).trimEnd('/')
             val message = buildString {
                 append("**Remote Support** (").append(reason).append(")\n")
                 if (relayUrl.isNotEmpty()) {
-                    append("Relay: ").append(if (relayConnected) "Connected" else "Connecting").append('\n')
+                    append("Relay Screen: ").append(relayUrl).append('\n')
+                    append("Relay Files: ").append(relayUrl).append("/files (")
+                        .append(if (relayConnected) "Connected" else "Connecting").append(")\n")
                 }
                 append("Screen Port: `").append(SERVER_PORT).append("` | Files Port: `").append(FILE_SERVER_PORT).append("`\n")
                 append(NetworkHelper.formatAddressUrls(currentIps, SERVER_PORT)).append('\n')

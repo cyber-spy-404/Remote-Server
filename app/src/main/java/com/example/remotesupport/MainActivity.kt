@@ -275,6 +275,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        lifecycleScope.launch {
+            val savedRelay = NetworkHelper.getSavedRelayUrl(this@MainActivity)
+            if (savedRelay.isNotEmpty()) {
+                NetworkHelper.warmUpRelay(savedRelay)
+            }
+        }
+
         handleResumeIntent(intent)
     }
 

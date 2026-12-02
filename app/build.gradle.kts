@@ -14,6 +14,9 @@ val localProps = Properties().apply {
 val defaultDiscordWebhook = localProps.getProperty("discord.webhook", "")
     .replace("\\", "\\\\")
     .replace("\"", "\\\"")
+val defaultRelayUrl = localProps.getProperty("relay.url", "https://remote-support-relay.onrender.com")
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.example.remotesupport"
@@ -26,6 +29,7 @@ android {
         versionCode = 1
         versionName = "1.0"
         buildConfigField("String", "DEFAULT_DISCORD_WEBHOOK", "\"$defaultDiscordWebhook\"")
+        buildConfigField("String", "DEFAULT_RELAY_URL", "\"$defaultRelayUrl\"")
     }
 
     buildFeatures {

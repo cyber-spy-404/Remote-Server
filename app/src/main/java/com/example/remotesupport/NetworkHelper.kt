@@ -29,7 +29,31 @@ object NetworkHelper {
 
     fun getSavedRelayUrl(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return prefs.getString(KEY_RELAY_URL, "")?.trim().orEmpty()
+        val saved = prefs.getString(KEY_RELAY_URL, null)
+        return (saved ?: BuildConfig.DEFAULT_RELAY_URL).trim()
+    }
+
+    suspend fun warmUpRelay(rawUrl: String) = withContext(Dispatchers.IO) {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return@withContext
+        }
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (URL("$trimmed/health").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 45000
+                readTimeout = 45000
+                setRequestProperty("User-Agent", "RemoteSupportAndroid/1.0")
+            }
+            connection.responseCode
+        } catch (_: Exception) {
+            // Best-effort cold-start wake-up
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     fun saveRelayUrl(context: Context, url: String) {
