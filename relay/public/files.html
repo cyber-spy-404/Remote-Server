@@ -3,7 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0f172a" />
   <meta name="description" content="Remote Support browser file manager for reading, uploading, editing, renaming, and deleting files." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f172a'/%3E%3Cpath d='M12 20a5 5 0 0 1 5-5h11l5 5h14a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H17a5 5 0 0 1-5-5V20z' fill='%232563eb'/%3E%3Crect x='16' y='26' width='32' height='19' rx='3' fill='%23f8fafc'/%3E%3Crect x='20' y='31' width='16' height='3' rx='1.5' fill='%2338bdf8'/%3E%3Crect x='20' y='37' width='22' height='3' rx='1.5' fill='%2360a5fa'/%3E%3C/svg%3E" />
   <title>Remote Support — File Manager</title>
   <style>
     :root {
@@ -496,15 +498,12 @@
       loadDir(currentPath);
     }
 
-    screenBtn.onclick = async () => {
-      try {
-        const res = await fetch("/health");
-        if (res.ok) {
-          location.href = "/";
-          return;
-        }
-      } catch (_) {}
-      location.href = `${location.protocol}//${location.hostname}:8080/`;
+    screenBtn.onclick = () => {
+      if (location.port === "8081") {
+        location.href = `${location.protocol}//${location.hostname}:8080/`;
+      } else {
+        location.href = "/";
+      }
     };
 
     upBtn.onclick = () => {

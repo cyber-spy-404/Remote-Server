@@ -53,6 +53,7 @@ import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respondFile
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.Routing
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
@@ -389,7 +390,7 @@ class MirroringService : Service() {
 
         val htmlContent = assets.open("index.html").bufferedReader().use { it.readText() }
         val filesHtmlContent = assets.open("files.html").bufferedReader().use { it.readText() }
-        startKtorServerAsync(htmlContent)
+        startKtorServerAsync(htmlContent, filesHtmlContent)
         startFileServerAsync(filesHtmlContent)
 
         val initialIps = NetworkHelper.getLocalIpv4Addresses()
@@ -833,7 +834,7 @@ class MirroringService : Service() {
         }
     }
 
-    private fun startKtorServerAsync(htmlContent: String) {
+    private fun startKtorServerAsync(htmlContent: String, filesHtmlContent: String) {
         serviceScope.launch {
             try {
                 val server = embeddedServer(CIO, port = SERVER_PORT, host = "0.0.0.0") {
@@ -847,6 +848,8 @@ class MirroringService : Service() {
                         get("/") {
                             call.respondText(htmlContent, ContentType.Text.Html)
                         }
+
+                        registerFileRoutes(filesHtmlContent, exposeAtRoot = false)
 
                         webSocket("/stream") {
                             authenticatedSessions.add(this)
@@ -891,75 +894,7 @@ class MirroringService : Service() {
             try {
                 val server = embeddedServer(CIO, port = FILE_SERVER_PORT, host = "0.0.0.0") {
                     routing {
-                        get("/") {
-                            call.respondText(filesHtmlContent, ContentType.Text.Html)
-                        }
-
-                        post("/api/auth") {
-                            if (authorizeFileCall(call)) {
-                                call.respondText("{\"ok\":true}", ContentType.Application.Json, HttpStatusCode.OK)
-                            }
-                        }
-
-                        get("/api/list") {
-                            if (!authorizeFileCall(call)) return@get
-                            val res = FileManagerHelper.list(call.request.queryParameters["path"])
-                            respondFileOp(call, res)
-                        }
-
-                        get("/api/read") {
-                            if (!authorizeFileCall(call)) return@get
-                            val res = FileManagerHelper.read(call.request.queryParameters["path"], forRelay = false)
-                            if (res.file != null && res.statusCode == 200) {
-                                val safeName = (res.fileName ?: "file").replace("\"", "_")
-                                call.response.header(
-                                    HttpHeaders.ContentDisposition,
-                                    ContentDisposition.Attachment.withParameter(
-                                        ContentDisposition.Parameters.FileName,
-                                        safeName
-                                    ).toString()
-                                )
-                                call.respondFile(res.file)
-                            } else {
-                                respondFileOp(call, res)
-                            }
-                        }
-
-                        post("/api/write") {
-                            if (!authorizeFileCall(call)) return@post
-                            val bytes = call.receive<ByteArray>()
-                            val res = FileManagerHelper.write(call.request.queryParameters["path"], bytes)
-                            respondFileOp(call, res)
-                        }
-
-                        post("/api/mkdir") {
-                            if (!authorizeFileCall(call)) return@post
-                            val res = FileManagerHelper.mkdir(call.request.queryParameters["path"])
-                            respondFileOp(call, res)
-                        }
-
-                        post("/api/rename") {
-                            if (!authorizeFileCall(call)) return@post
-                            val body = call.receiveText()
-                            val obj = try {
-                                JSONObject(body)
-                            } catch (_: Exception) {
-                                call.respondText(
-                                    "{\"ok\":false,\"error\":\"Invalid JSON\"}",
-                                    ContentType.Application.Json,
-                                    HttpStatusCode.BadRequest
-                                )
-                                return@post
-                            }
-                            val res = FileManagerHelper.rename(obj.optString("from"), obj.optString("to"))
-                            respondFileOp(call, res)
-                        }
-
-                        delete("/api/delete") {
-                            if (!authorizeFileCall(call)) return@delete
-                            val res = FileManagerHelper.delete(call.request.queryParameters["path"])
-                            respondFileOp(call, res)
-                        }
+                        registerFileRoutes(filesHtmlContent, exposeAtRoot = true)
                     }
                 }
                 fileServer = server
@@ -969,6 +904,84 @@ class MirroringService : Service() {
                     lastError = "File server failed on port $FILE_SERVER_PORT: ${e.message}"
                 )
             }
+        }
+    }
+
+    private fun Routing.registerFileRoutes(filesHtmlContent: String, exposeAtRoot: Boolean) {
+        if (exposeAtRoot) {
+            get("/") {
+                call.respondText(filesHtmlContent, ContentType.Text.Html)
+            }
+        }
+
+        get("/files") {
+            call.respondText(filesHtmlContent, ContentType.Text.Html)
+        }
+
+        post("/api/auth") {
+            if (authorizeFileCall(call)) {
+                call.respondText("{\"ok\":true}", ContentType.Application.Json, HttpStatusCode.OK)
+            }
+        }
+
+        get("/api/list") {
+            if (!authorizeFileCall(call)) return@get
+            val res = FileManagerHelper.list(call.request.queryParameters["path"])
+            respondFileOp(call, res)
+        }
+
+        get("/api/read") {
+            if (!authorizeFileCall(call)) return@get
+            val res = FileManagerHelper.read(call.request.queryParameters["path"], forRelay = false)
+            if (res.file != null && res.statusCode == 200) {
+                val safeName = (res.fileName ?: "file").replace("\"", "_")
+                call.response.header(
+                    HttpHeaders.ContentDisposition,
+                    ContentDisposition.Attachment.withParameter(
+                        ContentDisposition.Parameters.FileName,
+                        safeName
+                    ).toString()
+                )
+                call.respondFile(res.file)
+            } else {
+                respondFileOp(call, res)
+            }
+        }
+
+        post("/api/write") {
+            if (!authorizeFileCall(call)) return@post
+            val bytes = call.receive<ByteArray>()
+            val res = FileManagerHelper.write(call.request.queryParameters["path"], bytes)
+            respondFileOp(call, res)
+        }
+
+        post("/api/mkdir") {
+            if (!authorizeFileCall(call)) return@post
+            val res = FileManagerHelper.mkdir(call.request.queryParameters["path"])
+            respondFileOp(call, res)
+        }
+
+        post("/api/rename") {
+            if (!authorizeFileCall(call)) return@post
+            val body = call.receiveText()
+            val obj = try {
+                JSONObject(body)
+            } catch (_: Exception) {
+                call.respondText(
+                    "{\"ok\":false,\"error\":\"Invalid JSON\"}",
+                    ContentType.Application.Json,
+                    HttpStatusCode.BadRequest
+                )
+                return@post
+            }
+            val res = FileManagerHelper.rename(obj.optString("from"), obj.optString("to"))
+            respondFileOp(call, res)
+        }
+
+        delete("/api/delete") {
+            if (!authorizeFileCall(call)) return@delete
+            val res = FileManagerHelper.delete(call.request.queryParameters["path"])
+            respondFileOp(call, res)
         }
     }
 
@@ -1285,9 +1298,8 @@ class MirroringService : Service() {
                     append("Relay Files: ").append(relayUrl).append("/files (")
                         .append(if (relayConnected) "Connected" else "Connecting").append(")\n")
                 }
-                append("Screen Port: `").append(SERVER_PORT).append("` | Files Port: `").append(FILE_SERVER_PORT).append("`\n")
-                append(NetworkHelper.formatAddressUrls(currentIps, SERVER_PORT)).append('\n')
-                append("Files: ").append(NetworkHelper.formatAddressUrls(currentIps, FILE_SERVER_PORT))
+                append("LAN Screen (`").append(SERVER_PORT).append("`): ").append(NetworkHelper.formatAddressUrls(currentIps, SERVER_PORT)).append('\n')
+                append("LAN Files (`").append(FILE_SERVER_PORT).append("`): ").append(NetworkHelper.formatAddressUrls(currentIps, FILE_SERVER_PORT))
             }
 
             val result = NetworkHelper.sendDiscordMessage(webhookUrl, message)
@@ -1472,7 +1484,7 @@ class MirroringService : Service() {
                 if (autoResumed) "Remote Support Active (Auto-Resumed)" else "Remote Support Active"
             )
             .setContentText("Screen port $SERVER_PORT • Files port $FILE_SERVER_PORT")
-            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setSmallIcon(R.drawable.ic_stat_remote)
             .setContentIntent(openIntent)
             .setOngoing(true)
 
@@ -1529,7 +1541,7 @@ class MirroringService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText("Relay & file server kept alive • Tap Resume to share screen")
-            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setSmallIcon(R.drawable.ic_stat_remote)
             .setContentIntent(resumeIntent)
             .setOngoing(true)
             .addAction(

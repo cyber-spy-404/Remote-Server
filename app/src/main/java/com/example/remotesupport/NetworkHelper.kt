@@ -15,11 +15,15 @@ object NetworkHelper {
     private const val PREFS_NAME = "remote_support_prefs"
     private const val KEY_DISCORD_WEBHOOK = "discord_webhook_url"
     private const val KEY_RELAY_URL = "relay_url"
+    private const val FALLBACK_RELAY_URL = "https://remote-support-relay.onrender.com"
+
+    fun getDefaultRelayUrl(): String =
+        BuildConfig.DEFAULT_RELAY_URL.trim().trimEnd('/').ifEmpty { FALLBACK_RELAY_URL }
 
     fun getSavedWebhookUrl(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_DISCORD_WEBHOOK, null)
-        return (saved ?: BuildConfig.DEFAULT_DISCORD_WEBHOOK).trim()
+        val saved = prefs.getString(KEY_DISCORD_WEBHOOK, null)?.trim()
+        return if (saved.isNullOrEmpty()) BuildConfig.DEFAULT_DISCORD_WEBHOOK.trim() else saved
     }
 
     fun saveWebhookUrl(context: Context, url: String) {
@@ -29,8 +33,8 @@ object NetworkHelper {
 
     fun getSavedRelayUrl(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_RELAY_URL, null)
-        return (saved ?: BuildConfig.DEFAULT_RELAY_URL).trim()
+        val saved = prefs.getString(KEY_RELAY_URL, null)?.trim()?.trimEnd('/')
+        return if (saved.isNullOrEmpty()) getDefaultRelayUrl() else saved
     }
 
     suspend fun warmUpRelay(rawUrl: String) = withContext(Dispatchers.IO) {

@@ -175,7 +175,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         relayInput = EditText(this).apply {
-            hint = "Relay URL (https://....trycloudflare.com, optional)"
+            hint = "Relay URL (default: https://remote-support-relay.onrender.com)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setText(NetworkHelper.getSavedRelayUrl(this@MainActivity))
             setSingleLine(true)
@@ -311,7 +311,8 @@ class MainActivity : AppCompatActivity() {
         val addresses = state.addresses.ifEmpty { NetworkHelper.getLocalIpv4Addresses() }
         val screenUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.SERVER_PORT)
         val fileUrls = NetworkHelper.formatAddressUrls(addresses, MirroringService.FILE_SERVER_PORT)
-        ipText.text = "Screen (Port ${MirroringService.SERVER_PORT}):\n$screenUrls\n\nFiles (Port ${MirroringService.FILE_SERVER_PORT}):\n$fileUrls"
+        val savedRelay = NetworkHelper.getSavedRelayUrl(this)
+        ipText.text = "Cloud Relay (Anywhere):\nScreen: $savedRelay\nFiles: $savedRelay/files\n\nDirect Wi-Fi / LAN:\nScreen (Port ${MirroringService.SERVER_PORT}):\n$screenUrls\n\nFiles (Port ${MirroringService.FILE_SERVER_PORT}):\n$fileUrls"
 
         accessibilityStatusText.text = when {
             UiAutomationService.canTakeScreenshot() ->
@@ -358,7 +359,6 @@ class MainActivity : AppCompatActivity() {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
 
-        val savedRelay = NetworkHelper.getSavedRelayUrl(this)
         relayStatusText.text = when {
             state.relayStatus != null -> state.relayStatus
             savedRelay.isNotEmpty() -> "Relay configured: $savedRelay"
@@ -404,9 +404,11 @@ class MainActivity : AppCompatActivity() {
     private fun saveRelayFromInput(showToast: Boolean): Boolean {
         val raw = relayInput.text.toString().trim()
         if (raw.isEmpty()) {
-            NetworkHelper.saveRelayUrl(this, "")
-            relayStatusText.text = "Relay cleared (direct LAN/VPN mode only)"
-            if (showToast) Toast.makeText(this, "Relay URL cleared", Toast.LENGTH_SHORT).show()
+            val defaultUrl = NetworkHelper.getDefaultRelayUrl()
+            NetworkHelper.saveRelayUrl(this, defaultUrl)
+            relayInput.setText(defaultUrl)
+            relayStatusText.text = "Relay reset to default ($defaultUrl)"
+            if (showToast) Toast.makeText(this, "Default Relay URL restored", Toast.LENGTH_SHORT).show()
             return true
         }
         val normalized = NetworkHelper.normalizeRelayWebSocketUrl(raw)
@@ -415,13 +417,14 @@ class MainActivity : AppCompatActivity() {
             if (showToast) {
                 Toast.makeText(
                     this,
-                    "Enter a valid Relay URL (e.g. https://xxxx.trycloudflare.com)",
+                    "Enter a valid Relay URL (e.g. https://remote-support-relay.onrender.com)",
                     Toast.LENGTH_LONG
                 ).show()
             }
             return false
         }
-        NetworkHelper.saveRelayUrl(this, raw)
+        val cleaned = raw.trimEnd('/')
+        NetworkHelper.saveRelayUrl(this, cleaned)
         relayStatusText.text = "Relay saved ($normalized)"
         if (showToast) Toast.makeText(this, "Relay URL saved", Toast.LENGTH_SHORT).show()
         return true
